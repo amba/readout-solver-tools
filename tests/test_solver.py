@@ -17,6 +17,7 @@ from transmon_resonator import (
 )
 from transmon_resonator.core import (
     _DriveResponse,
+    _static_propagator,
     _TWO_PI_MHZ_TO_RAD_PER_NS,
 )
 
@@ -76,6 +77,34 @@ def test_drive_response_against_quadrature():
         )[0]
         assert abs(drive.a_d(t) - expected) < 2e-10
 
+    sample_times = np.array([0.0, 0.1, knots[1], 0.75, knots[2], 1.9])
+    assert np.allclose(
+        drive.a_d_array(sample_times),
+        [drive.a_d(float(t)) for t in sample_times],
+        rtol=0.0,
+        atol=1e-14,
+    )
+    assert np.allclose(
+        drive.integral_a_d_array(sample_times),
+        [drive.integral_a_d(float(t)) for t in sample_times],
+        rtol=0.0,
+        atol=1e-14,
+    )
+
+    zero_gamma_drive = _DriveResponse(segments, circuit.omega_d, 0.0j)
+    assert np.allclose(
+        zero_gamma_drive.a_d_array(sample_times),
+        [zero_gamma_drive.a_d(float(t)) for t in sample_times],
+        rtol=0.0,
+        atol=1e-14,
+    )
+    assert np.allclose(
+        zero_gamma_drive.integral_a_d_array(sample_times),
+        [zero_gamma_drive.integral_a_d(float(t)) for t in sample_times],
+        rtol=0.0,
+        atol=1e-14,
+    )
+
     # The accumulated drive phase must differentiate to Im(a_d).
     for t in (0.2, 0.7, 1.2, 1.9):
         h = 1e-6
@@ -100,7 +129,6 @@ def test_g_zero_phase_change_matches_analytic_and_preserves_populations():
         FixedStep(0.005),
         initial=0,
         collect_trace=True,
-        peak_samples_per_period=16,
     )
 
     assert np.isclose(result.populations[0], 1.0, atol=1e-20)
@@ -112,19 +140,21 @@ def test_g_zero_phase_change_matches_analytic_and_preserves_populations():
 
     assert result.times_ns[0] == 0.0
     assert result.times_ns[-1] == pytest.approx(2.0)
-    assert np.any(np.isclose(result.times_ns, 1.2, atol=1e-14))
 
-    times = np.linspace(0.0, 2.0, 200001)
-    analytic_peak = float(
-        np.max(np.abs(analytic_drive_only(circuit, segments, times)) ** 2)
+    midpoints = 0.5 * (result.times_ns[:-1] + result.times_ns[1:])
+    sample_times = np.concatenate((result.times_ns, midpoints))
+    expected_sampled_peak = float(
+        np.max(np.abs(analytic_drive_only(circuit, segments, sample_times)) ** 2)
     )
-    assert abs(result.peak_photons - analytic_peak) < 1e-9
+    assert result.peak_photons == pytest.approx(
+        expected_sampled_peak, rel=0.0, abs=1e-14
+    )
     assert result.peak_abs_alpha == pytest.approx(
         math.sqrt(result.peak_photons), rel=0.0, abs=1e-15
     )
 
 
-def test_peak_resolves_first_and_last_sampling_intervals():
+def test_sampled_peak_converges_when_step_is_halved():
     circuit = _circuit(
         coupling_mhz=0.0,
         resonator_freq_mhz=6500.0,
@@ -137,11 +167,17 @@ def test_peak_resolves_first_and_last_sampling_intervals():
     true_peak = float(
         np.max(np.abs(analytic_drive_only(circuit, segments, times)) ** 2)
     )
-    for dt in (0.001, 0.01, 0.05):
-        result = simulate(
-            circuit, segments, FixedStep(dt), initial=0, peak_samples_per_period=16
-        )
-        assert abs(result.peak_photons - true_peak) < 1e-10
+
+    coarse = simulate(circuit, segments, FixedStep(0.05), initial=0)
+    fine = simulate(circuit, segments, FixedStep(0.025), initial=0)
+    coarse_error = abs(coarse.peak_photons - true_peak) / true_peak
+    fine_error = abs(fine.peak_photons - true_peak) / true_peak
+
+    # The true maximum lies between the coarse sample times.  Halving the step
+    # must bring the sampled peak within a tolerance appropriate for the run.
+    assert coarse_error > 2e-2
+    assert fine_error < 2e-3
+    assert fine_error < coarse_error / 10.0
 
 
 def test_trace_collection_does_not_change_result():
@@ -157,7 +193,19 @@ def test_trace_collection_does_not_change_result():
     assert with_trace.times_ns[0] == 0.0
     assert with_trace.times_ns[-1] == pytest.approx(1.2)
     assert len(with_trace.times_ns) == len(with_trace.alpha)
-    assert np.any(np.isclose(with_trace.times_ns, 0.7, atol=1e-14))
+
+
+def test_trace_does_not_force_segment_boundaries_onto_grid():
+    circuit = _circuit(coupling_mhz=40.0)
+    segments = [PulseSegment(30.0, 0.0, 0.3), PulseSegment(20.0, 0.5, 0.5)]
+    result = simulate(
+        circuit, segments, FixedStep(0.19), initial=0, collect_trace=True
+    )
+    # T / dt rounds up to five steps of 0.16 ns, so 0.3 lies strictly inside
+    # the second step.
+    assert len(result.times_ns) == 6
+    assert 0.3 not in result.times_ns
+    assert np.allclose(np.diff(result.times_ns), 0.16, rtol=0.0, atol=1e-15)
 
 
 def test_convergence_trace_on_off_agreement():
@@ -178,6 +226,8 @@ def test_convergence_trace_on_off_agreement():
     assert np.array_equal(no_trace.populations, with_trace.populations)
     assert no_trace.peak_photons == with_trace.peak_photons
     assert np.allclose(with_trace.alpha[-1], with_trace.final_alpha)
+    deltas = np.diff(with_trace.times_ns)
+    assert np.allclose(deltas, deltas[0], rtol=0.0, atol=1e-15)
 
 
 @pytest.mark.parametrize("N_g", [-0.5, 0.5])
@@ -261,14 +311,12 @@ def test_coupled_pulses_against_unsplit_reference(circuit, segments):
         rtol=1e-10,
         atol=1e-12,
         max_step_ns=0.002,
-        peak_samples_per_period=64,
     )
     split = simulate(
         circuit,
         segments,
         FixedStep(0.0025),
         initial=0,
-        peak_samples_per_period=16,
     )
 
     assert np.max(np.abs(split.populations - reference.populations)) < 5e-8
@@ -290,7 +338,6 @@ def test_second_order_strang_refinement():
         segments,
         FixedStep(0.00015625),
         initial=0,
-        peak_samples_per_period=16,
     )
     errors = []
     for dt in (0.01, 0.005, 0.0025):
@@ -299,7 +346,6 @@ def test_second_order_strang_refinement():
             segments,
             FixedStep(dt),
             initial=0,
-            peak_samples_per_period=16,
         )
         errors.append(float(np.linalg.norm(run.populations - reference.populations)))
 
@@ -332,17 +378,15 @@ def test_carrier_synchronous_grid_can_miss_driven_transition():
         segments,
         FixedStep(cap / 16.0),
         initial=0,
-        peak_samples_per_period=16,
     )
     synchronous = simulate(
         circuit,
         segments,
         FixedStep(4.0 * carrier_period),
         initial=0,
-        peak_samples_per_period=16,
     )
     at_cap = simulate(
-        circuit, segments, FixedStep(cap), initial=0, peak_samples_per_period=16
+        circuit, segments, FixedStep(cap), initial=0
     )
 
     assert abs(synchronous.populations[1] - reference.populations[1]) > 1e-7
@@ -373,7 +417,6 @@ def test_validated_cap_on_nonsynchronous_grid_matches_reference():
         rtol=1e-10,
         atol=1e-12,
         max_step_ns=0.002,
-        peak_samples_per_period=64,
     )
     at_cap = simulate(circuit, segments, FixedStep(cap), initial=0)
     assert np.max(np.abs(at_cap.populations - reference.populations)) < 2e-7
@@ -402,6 +445,9 @@ def test_convergence_mode_and_refinement_limit_failure():
     assert result.converged is True
     assert result.refinement_count is not None and result.refinement_count >= 1
     assert result.final_step_cap_ns <= result.initial_step_cap_ns
+    assert result.initial_step_cap_ns == pytest.approx(
+        result.final_step_cap_ns * 2 ** result.refinement_count, rel=1e-12
+    )
     assert result.population_change <= 1e-5
     assert result.photon_change <= 1e-7
 
@@ -422,17 +468,38 @@ def test_convergence_mode_and_refinement_limit_failure():
     assert failed.population_change > 1e-30
 
 
-def test_fixed_step_lands_on_segment_boundaries_with_nondividing_dt():
+def test_fixed_step_uses_one_uniform_step_size():
     circuit = _circuit(coupling_mhz=40.0)
     segments = [PulseSegment(30.0, 0.0, 0.3), PulseSegment(20.0, 0.5, 0.5)]
     result = simulate(
         circuit, segments, FixedStep(0.007), initial=0, collect_trace=True
     )
+    nsteps = math.ceil(0.8 / 0.007)
+    step_ns = 0.8 / nsteps
     deltas = np.diff(result.times_ns)
+    assert result.times_ns.size == nsteps + 1
+    assert np.allclose(deltas, step_ns, rtol=0.0, atol=1e-15)
     assert np.max(deltas) <= 0.007 + 1e-14
     assert result.times_ns[0] == 0.0
     assert result.times_ns[-1] == pytest.approx(0.8)
-    assert np.any(np.isclose(result.times_ns, 0.3, atol=1e-14))
+    assert result.final_step_cap_ns == pytest.approx(step_ns, rel=0.0, abs=1e-15)
+    assert result.dt_ns == pytest.approx(step_ns, rel=0.0, abs=1e-15)
+
+
+def test_static_propagator_is_unitary_and_matches_eigenphases():
+    circuit = _circuit()
+    basis = build_basis(circuit)
+    h = 0.0123
+    propagator = _static_propagator(basis, h)
+
+    identity = np.eye(propagator.shape[0], dtype=complex)
+    assert np.max(np.abs(propagator.conj().T @ propagator - identity)) < 1e-12
+    for level in range(5):
+        evolved = propagator @ basis.eigenvectors[:, level]
+        expected = (
+            np.exp(-1j * basis.energies[level] * h) * basis.eigenvectors[:, level]
+        )
+        assert np.max(np.abs(evolved - expected)) < 1e-12
 
 
 def test_initial_vector_and_basis_convention():
@@ -503,16 +570,92 @@ def test_short_active_segment_is_not_falsely_converged():
         n_cut=10,
     )
     segments = [PulseSegment(0.0, 0.0, 10.0), PulseSegment(500.0, 0.0, 0.2)]
-    with pytest.warns(RuntimeWarning):
+    with pytest.warns(RuntimeWarning, match="convergence tolerance was not reached"):
         result = simulate(
             circuit,
             segments,
             Convergence(0.454, 1e-12, 1e-12, 3),
             initial=0,
         )
+    assert result.converged is False
     reference = simulate(circuit, segments, FixedStep(0.001), initial=0)
     assert np.max(np.abs(result.populations - reference.populations)) < 1e-9
     assert abs(result.peak_photons - reference.peak_photons) < 5e-8
+
+
+def test_gamma_zero_edge_case():
+    circuit = Circuit(
+        E_C_h_mhz=300.0,
+        E_J_h_mhz=8000.0,
+        resonator_freq_mhz=0.0,
+        drive_freq_mhz=6500.0,
+        coupling_mhz=20.0,
+        kappa_mhz=0.0,
+        N_g=0.0,
+        n_cut=8,
+    )
+    segments = [PulseSegment(20.0, 0.2, 0.1), PulseSegment(10.0, 0.8, 0.1)]
+    result = simulate(
+        circuit, segments, FixedStep(0.002), initial=0, collect_trace=True
+    )
+    reference = simulate_unsplit(
+        circuit,
+        segments,
+        initial=0,
+        rtol=1e-10,
+        atol=1e-12,
+        max_step_ns=0.001,
+        peak_samples_per_period=64,
+    )
+
+    assert np.isclose(np.sum(result.populations), 1.0, atol=1e-12)
+    assert np.max(np.abs(result.populations - reference.populations)) < 1e-12
+    assert abs(result.peak_photons - reference.peak_photons) < 1e-11
+    assert result.times_ns[-1] == pytest.approx(0.2)
+    assert np.all(np.isfinite(result.alpha))
+
+
+def test_peak_sampled_on_uniform_grid_matches_analytic():
+    circuit = Circuit(
+        E_C_h_mhz=300.0,
+        E_J_h_mhz=8000.0,
+        resonator_freq_mhz=6500.0,
+        drive_freq_mhz=6500.0,
+        coupling_mhz=0.0,
+        kappa_mhz=1.0,
+        N_g=0.0,
+        n_cut=4,
+    )
+    segments = [PulseSegment(50.0, 0.0, 0.9), PulseSegment(0.0, 0.0, 0.1)]
+    result = simulate(
+        circuit,
+        segments,
+        FixedStep(0.15),
+        initial=0,
+        collect_trace=True,
+    )
+    midpoints = 0.5 * (result.times_ns[:-1] + result.times_ns[1:])
+    sample_times = np.concatenate((result.times_ns, midpoints))
+    expected_sampled_peak = float(
+        np.max(np.abs(analytic_drive_only(circuit, segments, sample_times)) ** 2)
+    )
+
+    # With h = 1/7 ns the drive-off boundary at 0.9 ns is neither a step
+    # endpoint nor a midpoint, so the sampled peak misses the true maximum.
+    assert 0.9 not in result.times_ns
+    assert not np.any(np.isclose(midpoints, 0.9, rtol=0.0, atol=1e-14))
+    assert result.peak_photons == pytest.approx(
+        expected_sampled_peak, rel=0.0, abs=1e-10
+    )
+    dense_peak = float(
+        np.max(
+            np.abs(
+                analytic_drive_only(circuit, segments, np.linspace(0.0, 1.0, 200001))
+            )
+            ** 2
+        )
+    )
+    assert result.peak_photons < dense_peak
 
 
 def test_input_validation():
@@ -534,10 +677,3 @@ def test_input_validation():
         )
     with pytest.raises(ValueError):
         simulate(_circuit(), [], FixedStep(0.01))
-    with pytest.raises(ValueError):
-        simulate(
-            _circuit(),
-            [PulseSegment(10.0, 0.0, 0.1)],
-            FixedStep(0.01),
-            peak_abs_tol=-1.0,
-        )

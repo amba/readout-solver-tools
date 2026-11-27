@@ -2,19 +2,23 @@
 
 The implementation follows ``plan-numerics-v1.txt``.  All public inputs use
 MHz for frequencies and ns for time.  They are converted once, exactly as
-specified, to internal angular rates in rad/ns.
+specified, to internal angular rates in rad/ns.  The maximum photon number uses
+the sampled-peak simplification in ``plan-photon-number.txt``, which supersedes
+the intrastep peak refinement described in the numerical plan.  Each run uses a
+single uniform Strang step size, so the static transmon propagator is
+precomputed once per propagation pass.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Iterable, Sequence, Union
 
 import math
 import warnings
 
 import numpy as np
-from scipy.optimize import minimize_scalar
+from numba import njit
 
 _TWO_PI_MHZ_TO_RAD_PER_NS = 2.0 * math.pi * 1.0e-3
 _TINY = 1.0e-14
@@ -568,6 +572,22 @@ class _DriveResponse:
             + (1.0 / (2.0 * self.gamma)) * ((jp - lp) + (jm - lm))
         )
 
+    def integral_a_d_array(self, t: np.ndarray) -> np.ndarray:
+        """Vectorized integral from 0 to each time in ``t``."""
+        t = np.asarray(t, dtype=float)
+        if self._gamma_zero:
+            return np.asarray([self.integral_a_d(float(x)) for x in t], dtype=complex)
+
+        e = np.exp(-self.gamma * t)
+        jp = self._plain_eval_array(self.c_pi, self.amp_plus, self.cum_jp, t)
+        jm = self._plain_eval_array(self.c_mi, self.amp_minus, self.cum_jm, t)
+        lp = self._scaled_eval_array(self.c_plus, self.amp_plus, self.cum_lcp, t)
+        lm = self._scaled_eval_array(self.c_minus, self.amp_minus, self.cum_lcm, t)
+        return (
+            self.a0 * (1.0 - e) / self.gamma
+            + (1.0 / (2.0 * self.gamma)) * ((jp - lp) + (jm - lm))
+        )
+
     def theta_d(self, t: float) -> float:
         return float(np.imag(self.integral_a_d(t)))
 
@@ -577,19 +597,29 @@ class _DriveResponse:
 # ---------------------------------------------------------------------------
 
 
-def _b_update(b: complex, q: float, tau: float, g: float, gamma: complex) -> complex:
-    if abs(gamma) < _TINY:
+@njit(cache=True, inline="always")
+def _b_update(b, q, tau, g, gr, gi):
+    gamma = gr + 1j * gi
+    if abs(gamma) < 1.0e-14:
         return b + g * q * tau
-    decay = np.exp(-gamma * tau)
-    return decay * b + (g * q / gamma) * (-np.expm1(-gamma * tau))
+    z = gamma * tau
+    decay = np.exp(-z)
+    if abs(z) < 1.0e-4:
+        one_minus = z * (
+            1.0 + z * (-0.5 + z * (1.0 / 6.0 + z * (-1.0 / 24.0)))
+        )
+    else:
+        one_minus = -np.expm1(-z)
+    return decay * b + (g * q / gamma) * one_minus
 
 
-def _theta_b(b: complex, q: float, tau: float, g: float, gamma: complex) -> float:
-    if abs(gamma) < _TINY:
-        return float(np.imag(b * tau + 0.5 * g * q * tau * tau))
+@njit(cache=True, inline="always")
+def _theta_b(b, q, tau, g, gr, gi):
+    gamma = gr + 1j * gi
+    if abs(gamma) < 1.0e-14:
+        return (b * tau + 0.5 * g * q * tau * tau).imag
     z = gamma * tau
     if abs(z) < 1.0e-4:
-        # Avoid cancellation in tau - (1-exp(-gamma*tau))/gamma.
         one_minus_over_gamma = tau * (
             1.0 + z * (-0.5 + z * (1.0 / 6.0 + z * (-1.0 / 24.0)))
         )
@@ -602,56 +632,109 @@ def _theta_b(b: complex, q: float, tau: float, g: float, gamma: complex) -> floa
         value = b * one_minus / gamma + (g * q / gamma) * (
             tau - one_minus / gamma
         )
-    return float(np.imag(value))
+    return value.imag
 
 
-def _step_schedule(
-    duration_ns: float,
-    boundaries: Sequence[float],
-    dt_cap_ns: float,
-    min_steps_per_segment: int = 1,
-) -> np.ndarray:
-    """Uniform-in-segment endpoints with steps no larger than the cap.
+def _static_propagator(basis: Basis, h: float) -> np.ndarray:
+    """Dense charge-basis propagator exp(-i H0 h) for one fixed step ``h``.
 
-    ``min_steps_per_segment`` lets convergence mode refine every segment even
-    when its duration is shorter than the global maximum step.  This prevents a
-    short driven segment from being held at one step while only a long idle
-    segment is refined.
+    ``Basis.eigenvectors`` is real, so the transpose is also the adjoint.  The
+    result is complex symmetric, not Hermitian.
     """
-    times = [0.0]
-    min_steps = max(1, int(min_steps_per_segment))
-    for a, b in zip(boundaries[:-1], boundaries[1:]):
-        length = float(b - a)
-        if length <= 0.0:
-            continue
-        n = max(min_steps, int(math.ceil(length / dt_cap_ns - 1.0e-12)))
-        h = length / n
-        for i in range(1, n + 1):
-            times.append(float(a + i * h))
-    times[-1] = float(duration_ns)
-    return np.asarray(times, dtype=float)
+    phase = np.exp(-1j * basis.energies * h)
+    return np.ascontiguousarray((basis.eigenvectors * phase) @ basis.eigenvectors.T)
 
 
-@dataclass
-class _StepRecord:
-    t0: float
-    h: float
-    b_start: complex
-    b_mid: complex
-    q_start: float
-    q_end: float
+@njit(cache=True)
+def _propagate_numba(
+    psi0,
+    propagator,
+    q_diag,
+    nsteps,
+    h,
+    duration_ns,
+    theta_end,
+    theta_mid,
+    a_d_end,
+    a_d_mid,
+    gr,
+    gi,
+    g,
+    omega_d,
+    collect_trace,
+):
+    dim = psi0.size
+
+    psi = psi0.copy()
+
+    if collect_trace:
+        trace_alpha = np.empty(nsteps + 1, dtype=np.complex128)
+        trace_alpha[0] = 0.0 + 0.0j
+    else:
+        trace_alpha = np.empty(0, dtype=np.complex128)
+
+    q = 0.0
+    for j in range(dim):
+        q += (psi[j].real * psi[j].real + psi[j].imag * psi[j].imag) * q_diag[j]
+    b = 0.0 + 0.0j
+    peak_photons = 0.0
+
+    for i in range(nsteps):
+        # A, first half.
+        d_theta_d = theta_mid[i] - theta_end[i]
+        d_theta_b = _theta_b(b, q, 0.5 * h, g, gr, gi)
+        phase_scale = 2.0 * g * (d_theta_d + d_theta_b)
+        for j in range(dim):
+            psi[j] *= np.exp(-1j * phase_scale * q_diag[j])
+        b = _b_update(b, q, 0.5 * h, g, gr, gi)
+        field = a_d_mid[i] + b
+        photons = field.real * field.real + field.imag * field.imag
+        if photons > peak_photons:
+            peak_photons = photons
+
+        # B, full step.  The static transmon propagator is precomputed for the
+        # run's single step size and applied in the charge basis.
+        psi = np.dot(propagator, psi)
+
+        q = 0.0
+        for j in range(dim):
+            q += (
+                psi[j].real * psi[j].real + psi[j].imag * psi[j].imag
+            ) * q_diag[j]
+
+        # A, second half.
+        d_theta_d = theta_end[i + 1] - theta_mid[i]
+        d_theta_b = _theta_b(b, q, 0.5 * h, g, gr, gi)
+        phase_scale = 2.0 * g * (d_theta_d + d_theta_b)
+        for j in range(dim):
+            psi[j] *= np.exp(-1j * phase_scale * q_diag[j])
+        b = _b_update(b, q, 0.5 * h, g, gr, gi)
+        field = a_d_end[i + 1] + b
+        photons = field.real * field.real + field.imag * field.imag
+        if photons > peak_photons:
+            peak_photons = photons
+
+        if collect_trace:
+            # Use the exact pulse end on the last step; the arange grid can
+            # differ from N*h by one ulp.
+            t1 = duration_ns if i + 1 == nsteps else (i + 1) * h
+            trace_alpha[i + 1] = (a_d_end[i + 1] + b) * np.exp(1j * omega_d * t1)
+
+    return psi, b, peak_photons, trace_alpha
+
+
+def _step_count(duration_ns: float, dt_max_ns: float) -> int:
+    """Equal-step count with h at most the cap up to floating-point rounding."""
+    return max(1, int(math.ceil(duration_ns / dt_max_ns - 1.0e-12)))
 
 
 @dataclass
 class _RunOutput:
     populations: np.ndarray
     final_psi: np.ndarray
-    final_b: complex
-    final_q: float
     final_alpha: complex
     peak_photons: float
-    peak_sampling: dict
-    records: list[_StepRecord]
+    step_ns: float
     times_ns: np.ndarray | None
     alpha: np.ndarray | None
 
@@ -662,298 +745,60 @@ def _propagate(
     circuit: Circuit,
     drive: _DriveResponse,
     initial_psi: np.ndarray,
-    boundaries: np.ndarray,
-    dt_cap_ns: float,
+    nsteps: int,
     collect_trace: bool,
-    peak_abs_tol: float,
-    peak_base_spp: int,
-    peak_max_refinements: int,
-    min_steps_per_segment: int = 1,
 ) -> _RunOutput:
+    nsteps = max(1, int(nsteps))
+    h = drive.duration_ns / nsteps
     psi = np.asarray(initial_psi, dtype=complex).copy()
     eigvec = basis.eigenvectors
-    eigval = basis.energies
     q_diag = basis.charges - circuit.N_g
     gamma = complex(1j * circuit.omega_r + 0.5 * circuit.kappa)
     g = circuit.g
     omega_d = circuit.omega_d
-    b = 0.0 + 0.0j
-    q = float(np.real(np.sum(np.abs(psi) ** 2 * q_diag)))
 
-    endpoints = _step_schedule(
-        drive.duration_ns, boundaries, dt_cap_ns, min_steps_per_segment
+    # One step size per run, so the static transmon propagator is built once.
+    propagator = _static_propagator(basis, h)
+
+    endpoints = np.arange(nsteps + 1, dtype=float) * h
+    endpoints[-1] = drive.duration_ns
+    midpoints = 0.5 * (endpoints[:-1] + endpoints[1:])
+    a_d_end = drive.a_d_array(endpoints)
+    a_d_mid = drive.a_d_array(midpoints)
+    theta_end = np.imag(drive.integral_a_d_array(endpoints))
+    theta_mid = np.imag(drive.integral_a_d_array(midpoints))
+
+    psi, b, peak_photons, trace_alpha_array = _propagate_numba(
+        psi,
+        propagator,
+        q_diag,
+        nsteps,
+        h,
+        drive.duration_ns,
+        theta_end,
+        theta_mid,
+        a_d_end,
+        a_d_mid,
+        gamma.real,
+        gamma.imag,
+        g,
+        omega_d,
+        collect_trace,
     )
-    records: list[_StepRecord] = []
-    trace_times = [0.0] if collect_trace else None
-    trace_alpha = [0.0 + 0.0j] if collect_trace else None
-
-    n_steps = endpoints.size - 1
-    for istep in range(n_steps):
-        t0 = float(endpoints[istep])
-        t1 = float(endpoints[istep + 1])
-        h = t1 - t0
-        tm = t0 + 0.5 * h
-
-        b_start = b
-        q_start = q
-
-        # A, first half.
-        d_theta_d = np.imag(drive.integral_a_d(tm) - drive.integral_a_d(t0))
-        d_theta_b = _theta_b(b, q, 0.5 * h, g, gamma)
-        theta_n = 2.0 * g * q_diag * (d_theta_d + d_theta_b)
-        psi *= np.exp(-1j * theta_n)
-        b = _b_update(b, q, 0.5 * h, g, gamma)
-        b_mid = b
-
-        # B, full step: exact static transmon flow.
-        coeff = eigvec.T @ psi
-        coeff *= np.exp(-1j * eigval * h)
-        psi = eigvec @ coeff
-        q_end = float(np.real(np.sum(np.abs(psi) ** 2 * q_diag)))
-        q = q_end
-
-        # A, second half.
-        d_theta_d = np.imag(drive.integral_a_d(t1) - drive.integral_a_d(tm))
-        d_theta_b = _theta_b(b, q, 0.5 * h, g, gamma)
-        theta_n = 2.0 * g * q_diag * (d_theta_d + d_theta_b)
-        psi *= np.exp(-1j * theta_n)
-        b = _b_update(b, q, 0.5 * h, g, gamma)
-
-        records.append(
-            _StepRecord(
-                t0=t0,
-                h=h,
-                b_start=b_start,
-                b_mid=b_mid,
-                q_start=q_start,
-                q_end=q_end,
-            )
-        )
-
-        if collect_trace:
-            trace_times.append(t1)
-            trace_alpha.append((drive.a_d(t1) + b) * np.exp(1j * omega_d * t1))
 
     populations = np.abs(eigvec.T @ psi) ** 2
-    final_alpha = (drive.a_d(drive.duration_ns) + b) * np.exp(
-        1j * omega_d * drive.duration_ns
-    )
-
-    peak_photons, peak_sampling = _estimate_peak(
-        records=records,
-        drive=drive,
-        gamma=gamma,
-        g=g,
-        omega_d=omega_d,
-        omega_r=circuit.omega_r,
-        abs_tol=peak_abs_tol,
-        base_spp=peak_base_spp,
-        max_refinements=peak_max_refinements,
-    )
-
+    final_alpha = (a_d_end[-1] + b) * np.exp(1j * omega_d * drive.duration_ns)
+    trace_times = endpoints if collect_trace else None
+    trace_alpha = trace_alpha_array if collect_trace else None
     return _RunOutput(
         populations=populations,
         final_psi=psi,
-        final_b=b,
-        final_q=q,
         final_alpha=complex(final_alpha),
         peak_photons=float(peak_photons),
-        peak_sampling=peak_sampling,
-        records=records,
+        step_ns=float(h),
         times_ns=np.asarray(trace_times, dtype=float) if collect_trace else None,
         alpha=np.asarray(trace_alpha, dtype=complex) if collect_trace else None,
     )
-
-
-# ---------------------------------------------------------------------------
-# Peak |alpha(t)|^2 estimation
-# ---------------------------------------------------------------------------
-
-
-def _alpha_sq_point(
-    s: float,
-    record: _StepRecord,
-    drive: _DriveResponse,
-    gamma: complex,
-    g: float,
-    omega_d: float,
-) -> float:
-    t0 = record.t0
-    h = record.h
-    tm = t0 + 0.5 * h
-    if s <= tm:
-        tau = max(0.0, s - t0)
-        b = _b_update(record.b_start, record.q_start, tau, g, gamma)
-    else:
-        tau = max(0.0, s - tm)
-        b = _b_update(record.b_mid, record.q_end, tau, g, gamma)
-    alpha = (drive.a_d(s) + b) * np.exp(1j * omega_d * s)
-    return float(abs(alpha) ** 2)
-
-
-def _alpha_sq_array(
-    s: np.ndarray,
-    record: _StepRecord,
-    drive: _DriveResponse,
-    gamma: complex,
-    g: float,
-    omega_d: float,
-) -> np.ndarray:
-    s = np.asarray(s, dtype=float)
-    t0 = record.t0
-    h = record.h
-    tm = t0 + 0.5 * h
-    first = s <= tm
-    b = np.empty(s.shape, dtype=complex)
-    if np.any(first):
-        tau = np.maximum(0.0, s[first] - t0)
-        b[first] = _b_update_array(record.b_start, record.q_start, tau, g, gamma)
-    if np.any(~first):
-        tau = np.maximum(0.0, s[~first] - tm)
-        b[~first] = _b_update_array(record.b_mid, record.q_end, tau, g, gamma)
-    alpha = (drive.a_d_array(s) + b) * np.exp(1j * omega_d * s)
-    return np.abs(alpha) ** 2
-
-
-def _b_update_array(
-    b: complex, q: float, tau: np.ndarray, g: float, gamma: complex
-) -> np.ndarray:
-    tau = np.asarray(tau, dtype=float)
-    if abs(gamma) < _TINY:
-        return b + g * q * tau
-    decay = np.exp(-gamma * tau)
-    return decay * b + (g * q / gamma) * (-np.expm1(-gamma * tau))
-
-
-def _peak_scan(
-    records: Sequence[_StepRecord],
-    drive: _DriveResponse,
-    gamma: complex,
-    g: float,
-    omega_d: float,
-    omega_r: float,
-    samples_per_period: int,
-    min_samples_per_step: int,
-) -> float:
-    omega_char = max(
-        2.0 * abs(omega_d),
-        abs(omega_r),
-        2.0 * abs(g),
-        abs(complex(gamma).imag),
-        2.0 * abs(complex(gamma).real),
-        1.0,
-    )
-    period = 2.0 * math.pi / omega_char
-    target_spacing = period / float(max(1, samples_per_period))
-
-    best = 0.0
-    for record in records:
-        h = record.h
-        if h <= 0.0:
-            continue
-        n = max(
-            max(2, int(min_samples_per_step)),
-            int(math.ceil(h / target_spacing - 1.0e-12)),
-        )
-        s = np.linspace(record.t0, record.t0 + h, n + 1)
-        values = _alpha_sq_array(s, record, drive, gamma, g, omega_d)
-        local_best = float(np.max(values))
-        if local_best > best:
-            best = local_best
-
-        # Refine every sampled local maximum, including maxima in the first
-        # and last sampling intervals of the step.  Endpoint values themselves
-        # are exact samples and are covered by the global maximum above.
-        interior = np.nonzero(
-            (values[1:-1] >= values[:-2]) & (values[1:-1] >= values[2:])
-        )[0] + 1
-        candidates = [int(i) for i in interior]
-        if values[0] >= values[1]:
-            candidates.append(0)
-        if values[-1] >= values[-2]:
-            candidates.append(n)
-
-        for i in candidates:
-            left = float(s[max(0, i - 1)])
-            right = float(s[min(n, i + 1)])
-            if right <= left:
-                continue
-            result = minimize_scalar(
-                lambda x: -_alpha_sq_point(
-                    float(x), record, drive, gamma, g, omega_d
-                ),
-                bounds=(left, right),
-                method="bounded",
-                options={
-                    "xatol": max(1.0e-13, (right - left) * 1.0e-10),
-                    "maxiter": 100,
-                },
-            )
-            if result.success:
-                candidate = -float(result.fun)
-                if candidate > best:
-                    best = candidate
-    return best
-
-
-def _estimate_peak(
-    *,
-    records: Sequence[_StepRecord],
-    drive: _DriveResponse,
-    gamma: complex,
-    g: float,
-    omega_d: float,
-    omega_r: float,
-    abs_tol: float,
-    base_spp: int,
-    max_refinements: int,
-) -> tuple[float, dict]:
-    """Adaptively refine an internal peak grid, independent of trace output.
-
-    Every refinement increases both the carrier sampling and the minimum
-    number of samples per step, so successive grids are genuinely different
-    even for steps much shorter than a carrier period.
-    """
-    spp = max(2, int(base_spp))
-    min_samples = 4
-    previous: float | None = None
-    last_change = math.inf
-    max_scans = max(1, int(max_refinements))
-    scans = 0
-    for scan_index in range(max_scans):
-        peak = _peak_scan(
-            records,
-            drive,
-            gamma,
-            g,
-            omega_d,
-            omega_r,
-            samples_per_period=spp,
-            min_samples_per_step=min_samples,
-        )
-        scans = scan_index + 1
-        if previous is not None:
-            last_change = abs(peak - previous)
-            if last_change <= abs_tol:
-                return peak, {
-                    "samples_per_period": spp,
-                    "min_samples_per_step": min_samples,
-                    "scans": scans,
-                    "refinements": scans - 1,
-                    "last_change": last_change,
-                }
-        previous = peak
-        spp *= 2
-        min_samples *= 2
-
-    assert previous is not None
-    return previous, {
-        "samples_per_period": spp // 2,
-        "min_samples_per_step": max(4, min_samples // 2),
-        "scans": scans,
-        "refinements": max(0, scans - 1),
-        "last_change": last_change,
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -966,11 +811,11 @@ def validated_max_step_ns(
     segments: Sequence[PulseSegment] | Iterable[Sequence[float]],
     initial: Union[int, np.integer, Sequence[complex], np.ndarray] = 0,
 ) -> float:
-    """Conservative maximum step used to start convergence-mode refinement.
+    """Upper bound on the step used to start convergence-mode refinement.
 
     The cap resolves the carrier, the resonator, the coupling, and the
     transmon transitions in the populated low-energy window.  It is deliberately
-    non-commensurate with the drive period so that carrier-synchronous false
+    not a simple fraction of the drive period so that carrier-synchronous false
     zeros are not used as the starting grid.
     """
     segs = _coerce_segments(segments)
@@ -1021,7 +866,7 @@ def validated_max_step_ns(
         cap = min(cap, period / 17.3)
 
     if not math.isfinite(cap) or cap <= 0.0:
-        cap = min(seg.duration_ns for seg in segs) / 1000.0
+        cap = sum(seg.duration_ns for seg in segs) / 1000.0
     return float(cap)
 
 
@@ -1051,7 +896,12 @@ def _coerce_segments(
 
 @dataclass
 class SimulationResult:
-    """Final observables and accuracy metadata."""
+    """Final observables and accuracy metadata.
+
+    ``final_step_cap_ns`` and ``initial_step_cap_ns`` hold the actual uniform
+    step size h = T/N used by the accepted and starting runs; the requested
+    value is only a maximum.  ``dt_ns`` is an alias for ``final_step_cap_ns``.
+    """
 
     populations: np.ndarray
     peak_photons: float
@@ -1072,7 +922,6 @@ class SimulationResult:
     validated_step_cap_ns: float | None = None
     times_ns: np.ndarray | None = None
     alpha: np.ndarray | None = None
-    peak_sampling: dict = field(default_factory=dict)
     edge_populations: tuple[float, float] = (0.0, 0.0)
 
     @property
@@ -1091,9 +940,6 @@ def simulate(
     initial: Union[int, np.integer, Sequence[complex], np.ndarray] = 0,
     *,
     collect_trace: bool = False,
-    peak_samples_per_period: int = 16,
-    peak_max_refinements: int = 8,
-    peak_abs_tol: float | None = None,
     start_dt_cap_ns: float | None = None,
 ) -> SimulationResult:
     """Run one whole pulse with either fixed-step or convergence accuracy.
@@ -1112,53 +958,32 @@ def simulate(
         undriven eigenbasis at ``circuit.N_g``.  The resonator starts at
         ``alpha = 0``.
     collect_trace
-        If true, return ``(times_ns, alpha)`` at the accepted run's step
+        If true, return ``(times_ns, alpha)`` at the accepted run's uniform step
         endpoints.  Trace collection does not affect propagation or accuracy
         decisions.
     start_dt_cap_ns
-        Optional override for the convergence-mode starting step.  It is
-        clipped to :func:`validated_max_step_ns` so that the false-zero guard
-        cannot be bypassed.
+        Optional cap on the convergence-mode starting step.  It is clipped to
+        :func:`validated_max_step_ns` so that the false-zero guard cannot be
+        bypassed.  It is ignored in fixed-step mode.
     """
-    if peak_abs_tol is not None:
-        peak_abs_tol = _as_finite_float(peak_abs_tol, "peak_abs_tol")
-        if peak_abs_tol <= 0.0:
-            raise ValueError("peak_abs_tol must be positive")
-    if peak_samples_per_period <= 0:
-        raise ValueError("peak_samples_per_period must be positive")
-    if peak_max_refinements <= 0:
-        raise ValueError("peak_max_refinements must be positive")
-
     segs = _coerce_segments(segments)
-    boundaries = np.asarray(
-        [0.0] + list(np.cumsum([seg.duration_ns for seg in segs])), dtype=float
-    )
     basis = build_basis(circuit)
     initial_amplitudes, initial_psi = _prepare_initial(basis, initial)
 
     gamma = complex(1j * circuit.omega_r + 0.5 * circuit.kappa)
     drive = _DriveResponse(segs, circuit.omega_d, gamma, initial_alpha=0.0j)
 
-    base_spp = max(2, int(peak_samples_per_period))
-    max_peak_ref = max(1, int(peak_max_refinements))
-
     if isinstance(accuracy, FixedStep):
-        if peak_abs_tol is None:
-            target_peak_tol = 1.0e-10
-        else:
-            target_peak_tol = float(peak_abs_tol)
+        nsteps = _step_count(drive.duration_ns, float(accuracy.dt_ns))
         run = _propagate(
             basis=basis,
             circuit=circuit,
             drive=drive,
             initial_psi=initial_psi,
-            boundaries=boundaries,
-            dt_cap_ns=accuracy.dt_ns,
+            nsteps=nsteps,
             collect_trace=collect_trace,
-            peak_abs_tol=target_peak_tol,
-            peak_base_spp=base_spp,
-            peak_max_refinements=max_peak_ref,
         )
+        step_ns = run.step_ns
         final_amplitudes = basis.charge_to_eigen(run.final_psi)
         return SimulationResult(
             populations=run.populations,
@@ -1171,13 +996,12 @@ def simulate(
             final_eigen_amplitudes=final_amplitudes,
             final_charge_state=run.final_psi,
             mode="fixed_step",
-            final_step_cap_ns=float(accuracy.dt_ns),
+            final_step_cap_ns=float(step_ns),
             converged=None,
-            initial_step_cap_ns=float(accuracy.dt_ns),
+            initial_step_cap_ns=float(step_ns),
             validated_step_cap_ns=None,
             times_ns=run.times_ns,
             alpha=run.alpha,
-            peak_sampling=run.peak_sampling,
             edge_populations=(
                 float(abs(run.final_psi[0]) ** 2),
                 float(abs(run.final_psi[-1]) ** 2),
@@ -1214,52 +1038,42 @@ def simulate(
             RuntimeWarning,
             stacklevel=2,
         )
-    # Ensure the first halving actually changes at least one segment's grid.
-    # This also avoids a false "zero change" when the whole pulse is shorter
-    # than the requested maximum step.
-    dt_cap = min(initial_cap, validated_cap, 0.5 * max(s.duration_ns for s in segs))
-
-    peak_target = max(float(accuracy.photon_tol) / 10.0, 1.0e-13)
-    if peak_abs_tol is not None:
-        peak_target = min(peak_target, float(peak_abs_tol))
+    # Ensure the first refinement actually changes the grid and avoid a
+    # false "zero change" when the whole pulse is shorter than the requested
+    # maximum step.
+    dt_cap = min(initial_cap, validated_cap, 0.5 * drive.duration_ns)
+    nsteps = _step_count(drive.duration_ns, dt_cap)
 
     coarse = _propagate(
         basis=basis,
         circuit=circuit,
         drive=drive,
         initial_psi=initial_psi,
-        boundaries=boundaries,
-        dt_cap_ns=dt_cap,
+        nsteps=nsteps,
         collect_trace=collect_trace,
-        peak_abs_tol=peak_target,
-        peak_base_spp=base_spp,
-        peak_max_refinements=max_peak_ref,
-        min_steps_per_segment=1,
     )
+    initial_step_ns = coarse.step_ns
 
     refinement_count = 0
     population_change = math.nan
     photon_change = math.nan
     converged = False
     final_run = coarse
-    final_dt = dt_cap
+    final_step_ns = initial_step_ns
 
     for _ in range(int(accuracy.max_refinements)):
-        refined_dt = dt_cap * 0.5 ** (refinement_count + 1)
+        # Doubling the step count halves the single uniform step exactly.
+        refined_nsteps = nsteps * 2 ** (refinement_count + 1)
         fine = _propagate(
             basis=basis,
             circuit=circuit,
             drive=drive,
             initial_psi=initial_psi,
-            boundaries=boundaries,
-            dt_cap_ns=refined_dt,
+            nsteps=refined_nsteps,
             collect_trace=collect_trace,
-            peak_abs_tol=peak_target,
-            peak_base_spp=base_spp,
-            peak_max_refinements=max_peak_ref,
-            min_steps_per_segment=2 ** (refinement_count + 1),
         )
         refinement_count += 1
+        refined_step_ns = fine.step_ns
         population_change = float(np.max(np.abs(fine.populations - coarse.populations)))
         photon_change = float(abs(fine.peak_photons - coarse.peak_photons))
 
@@ -1269,17 +1083,17 @@ def simulate(
         ):
             converged = True
             final_run = fine
-            final_dt = refined_dt
+            final_step_ns = refined_step_ns
             break
 
         coarse = fine
         final_run = fine
-        final_dt = refined_dt
+        final_step_ns = refined_step_ns
 
     if not converged:
         warnings.warn(
             "convergence tolerance was not reached within max_refinements; "
-            f"reporting the nonconverged finest run at dt={final_dt:g} ns",
+            f"reporting the nonconverged finest run at dt={final_step_ns:g} ns",
             RuntimeWarning,
             stacklevel=2,
         )
@@ -1296,16 +1110,15 @@ def simulate(
         final_eigen_amplitudes=final_amplitudes,
         final_charge_state=final_run.final_psi,
         mode="convergence",
-        final_step_cap_ns=float(final_dt),
+        final_step_cap_ns=float(final_step_ns),
         refinement_count=refinement_count,
         population_change=float(population_change),
         photon_change=float(photon_change),
         converged=bool(converged),
-        initial_step_cap_ns=float(dt_cap),
+        initial_step_cap_ns=float(initial_step_ns),
         validated_step_cap_ns=float(validated_cap),
         times_ns=final_run.times_ns,
         alpha=final_run.alpha,
-        peak_sampling=final_run.peak_sampling,
         edge_populations=(
             float(abs(final_run.final_psi[0]) ** 2),
             float(abs(final_run.final_psi[-1]) ** 2),

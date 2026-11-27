@@ -1,12 +1,17 @@
 # transmon-resonator
 
 A pip-installable NumPy/SciPy reference solver for the non-RWA semiclassical
-transmon--resonator equations in `plan-numerics-v1.txt`.
+transmon--resonator equations in `plan-numerics-v1.txt`. Maximum photon number
+follows the sampled-peak simplification in `plan-photon-number.txt`, which
+supersedes the intrastep peak refinement described in the numerical plan.
 
-The propagator uses the full static transmon charge basis, the exact static
-transmon flow in its eigenbasis, the closed-form drive-only resonator response
+The propagator uses the full static transmon charge basis, a precomputed dense
+static transmon propagator, the closed-form drive-only resonator response
 (including the counter-rotating term), and a second-order Strang composition.
-There are no compiled extensions and no JIT dependency.
+The Strang step size is uniform over the whole pulse, so the transmon
+propagator is built once per propagation pass (and rebuilt when convergence
+mode refines the step). The time-stepping loop is compiled with
+Numba, which is a required dependency; there is no custom compiled extension.
 
 ## Install
 
@@ -20,6 +25,17 @@ For tests:
 python -m pip install ".[test]"
 python -m pytest
 ```
+
+The Strang time-stepping loop runs as a Numba-compiled kernel in the solver
+module. Peak photon number is tracked at the midpoint and endpoint of every
+Strang step as the pulse propagates; there is no separate peak scan. The first
+call after a cache miss pays a one-time JIT compilation cost; later calls reuse
+the compiled kernels and the on-disk Numba cache. If the installed package
+directory is read-only, the disk cache cannot be written, so each new process
+may recompile.
+
+A ready-to-run example is provided in
+[`examples/two_segment_ringdown.py`](examples/two_segment_ringdown.py).
 
 ## Units and conventions
 
@@ -96,14 +112,18 @@ not make a convergence claim.
 `SimulationResult` provides:
 
 * `populations[k] = |<k|psi(T)>|^2` in the same undriven basis used for input.
-* `peak_photons = max |alpha(t)|^2` over the whole pulse, including both
-  endpoints, and `peak_abs_alpha = sqrt(peak_photons)`.
+* `peak_photons = max |alpha(t)|^2` sampled at the midpoint and end of every
+  Strang step over the whole pulse, and `peak_abs_alpha = sqrt(peak_photons)`.
+  The maximum can fall between sample times, so this is an estimate.
 * `final_alpha`, the final rotating-frame field.
 * `times_ns` and `alpha` when `collect_trace=True`. These are the accepted
-  run's step endpoints, including `t=0`, segment boundaries, and `T`; `alpha`
-  is in the rotating frame of the numerical plan.
+  run's uniform step endpoints, starting at `t=0` and ending at `T`; segment
+  boundaries generally fall inside a step. `alpha` is in the rotating frame of
+  the numerical plan.
 * Convergence metadata: `final_step_cap_ns`, `refinement_count`,
   `population_change`, `photon_change`, and `converged`.
+  `final_step_cap_ns` and `initial_step_cap_ns` report the uniform step size
+  actually used, which is no larger than the requested maximum.
 * The transmon `basis`, initial/final eigenbasis amplitudes, final charge
   state, and edge populations.
 
@@ -113,14 +133,17 @@ convergence decision.
 
 ## Accuracy modes
 
-`FixedStep(dt_ns)` uses the requested value as a maximum step and shortens
-steps to land exactly on every segment boundary and on the pulse end.
+`FixedStep(dt_ns)` uses the requested value as a maximum step. The whole pulse
+is covered by N = ceil(T / dt_ns) equal steps of size h = T / N, so one step
+size is used everywhere. Segment boundaries generally fall inside a step; the
+closed-form drive response still resolves them exactly. A requested step
+comparable to or larger than T therefore yields very few steps, so choose
+dt small enough to resolve the segments that matter.
 
 `Convergence(initial_dt_ns, population_tol, photon_tol, max_refinements)`
-reruns the entire pulse from the same initial state with successively halved
-maximum steps, holding `n_cut` fixed. Short segments are also refined so that a
-brief driven segment cannot be held at one step while only a long idle segment
-is refined. For each coarse/fine pair it computes
+reruns the entire pulse from the same initial state, holding `n_cut` fixed.
+Each refinement doubles N, which halves the single uniform step exactly. For
+each coarse/fine pair it computes
 
 ```text
 population change = max_k |P_k(fine) - P_k(coarse)|
@@ -131,15 +154,30 @@ and accepts the finer run only when both are within tolerance. If the
 refinement limit is reached, `converged` is `False`, the last changes are
 reported, and a `RuntimeWarning` is issued. The starting step is clipped to a
 conservative validated cap that resolves the carrier, cavity, coupling, and
-populated transmon transitions; the cap is deliberately non-commensurate with
-the carrier period. A warning is issued if `initial_dt_ns` exceeds this cap.
+populated transmon transitions; the cap is deliberately not a simple fraction
+of the carrier period. A warning is issued if `initial_dt_ns` exceeds this cap.
 The optional `start_dt_cap_ns` override is clipped to the same validated cap,
 so it cannot bypass the carrier-alias guard.
 
-The internal peak grid is independent of trace requests. Intrastep samples
-are evaluated from the Strang subflows, local extrema are refined, and the
-sampling density is increased until the peak change is small compared with the
-photon tolerance in convergence mode.
+`peak_photons` is sampled at the midpoint and end of every Strang step while
+the pulse propagates; there is no separate peak scan or intrastep extremum
+search. Because segment boundaries are not forced onto the grid, a peak at a
+boundary is not sampled specially: it is seen only if the boundary happens to
+coincide with a sample, otherwise through the adjacent step samples. This
+estimate can
+miss a maximum between sample times. In convergence
+mode the sampled peak is compared directly between the coarse and halved runs.
+That comparison is a heuristic: both grids can miss the same maximum, so it
+does not replace the carrier-alias guard in `validated_max_step_ns`. If a
+tighter peak estimate is needed, use a smaller step.
+
+## Performance
+
+For a 20 us, two-segment pulse with `f_res = 7 GHz`, `E_C/h = 200 MHz`,
+`E_J/h = 20 GHz`, `g/(2*pi) = 50 MHz`, `kappa/(2*pi) = 100 kHz`, `n_cut = 50`,
+and a fixed step of `0.02 ns`, the warm Numba path runs in about 7 s on the
+development machine. The first call after a cache miss includes one-time
+compilation.
 
 ## Independent checks included in the package
 
@@ -148,7 +186,7 @@ including the counter-rotating drive, for comparison with the propagator.
 `simulate_unsplit` integrates the original equations directly with SciPy
 DOP853 as a resolved unsplit reference for nonzero coupling.
 
-The test suite covers the `g = 0` phase-change pulse, both gate-charge
-endpoints, cutoff refinement, trace on/off agreement, resonant and dispersive
-coupled pulses against the unsplit reference, and the refinement-limit failure
-path.
+The test suite covers the `g = 0` phase-change pulse, sampled-peak convergence
+when halving the step, both gate-charge endpoints, cutoff refinement, trace
+on/off agreement, resonant and dispersive coupled pulses against the unsplit
+reference, the `gamma == 0` edge case, and the refinement-limit failure path.

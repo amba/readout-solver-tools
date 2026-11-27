@@ -1,0 +1,30 @@
+Midpoint estimate for the readout drive frequency
+================================================
+
+Use the midpoint of the two state-dependent resonator frequencies as the
+initial drive frequency for equal peak photon numbers. If fᵣ is the bare
+resonator frequency and δf₀, δf₁ are its shifts for initial transmon states
+|0⟩ and |1⟩, the estimate is
+
+  f_mid = ((fᵣ + δf₀) + (fᵣ + δf₁)) / 2 = fᵣ + (δf₀ + δf₁) / 2.
+
+To obtain the shifts, diagonalize the undriven transmon at the specified
+offset charge N_g. Let Eⱼ be its eigenenergies, dⱼₖ = (Eⱼ − Eₖ) / h the
+signed transition frequency (h is Planck's constant), Qⱼₖ = ⟨j|n − N_g|k⟩,
+and g_f = g / (2π) the coupling coefficient of the charge operator. Use MHz
+for fᵣ, dⱼₖ, and g_f. For each j = 0, 1, the second-order dispersive shift is
+
+  δfⱼ ≈ g_f² ∑ₖ |Qⱼₖ|² (1 / (dⱼₖ + fᵣ) + 1 / (dⱼₖ − fᵣ)).
+
+Sum over all retained levels k other than j. The two denominators retain
+both rotating and counter-rotating contributions. The estimate assumes
+weak drive and |dⱼₖ ± fᵣ| ≫ |g_f Qⱼₖ| for appreciably coupled transitions.
+
+Two linear resonances with equal linewidths and equal drive strengths have
+equal steady-state photon numbers at their midpoint. For a finite pulse,
+check the estimate by simulating the same pulse from each initial state.
+If needed, vary the drive frequency f to find the crossing nearest f_mid:
+
+  D(f) = maxₜ |α₀(t; f)|² − maxₜ |α₁(t; f)|² = 0.
+
+Take the maxima separately over the full pulse; they can occur at different times.

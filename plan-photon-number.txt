@@ -1,0 +1,15 @@
+Question
+--------
+Assuming that we only need an estimate of the maximum photon number, how should we simplify the implementation?
+
+Answer
+------
+Compute the peak during propagation and remove the separate peak scan. I’d sample at the midpoint and end of every Strang step. Both resonator updates already happen there, so no extra transmon evolution is needed.
+
+- Initialize peak_photons to zero. After each A half-step, combine the known drive field a_d with the current backaction field b and update the running maximum. The photon number is |a_d + b|²; there is no need to rotate the field or take a square root.
+- The Numba path already prepares a_d at endpoints. Supply its midpoint values too. Then remove the per-step records used only by the peak scan, the repeated scans, and the golden-section searches. Peak tracking itself needs just one scalar and works even when trace output is off.
+- Return this as a sampled peak. It can miss a maximum between samples. In convergence mode, compare it when halving the solver step. For the equal-photon frequency search, use the cheap estimate during the search, then recheck both peaks at the selected frequency with a finer step. Their individual sampling errors matter when taking the difference.
+
+For the 101-state benchmark, the separate scans consumed 70 ms of 97 ms. Removing them leaves about 27 ms before adding the midpoint field evaluations. That makes this a better first optimization than rewriting the propagation kernel.
+
+I’d keep the existing peak finder as a test reference. The key test is a pulse whose true maximum falls between sample times: check that halving the step brings the sampled peak within the photon tolerance you actually need.

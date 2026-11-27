@@ -6,4 +6,7 @@ Build agent: After finishing the build, call one or more review agents.
 
 
 
-Never read or write files in ./obsolete. 
+Never read or write files in ./obsolete.
+
+
+Source the venv ./venv in order to run python
