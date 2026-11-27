@@ -1,0 +1,609 @@
+IMPLEMENTATION PLAN v1: SEMICLASSICAL TRANSMON–RESONATOR PROPAGATION WITHOUT RWA
+=====================================================================================
+
+1. PROBLEM
+----------
+
+Propagate the coupled semiclassical system
+
+  ψ ∈ ℂ^N    transmon wavefunction in N consecutive physical charge states
+  α ∈ ℂ      classical resonator amplitude
+
+with Hamiltonian
+
+  H(t) = 4E_C (n − N_g)² + 2g Im(α e^{−iω_d t}) (n − N_g) − (E_J / 2)(S + S†),
+
+where S|n⟩ = |n+1⟩, S†|n⟩ = |n−1⟩, and open boundaries are used
+(ψ vanishes just outside the chosen window). Distinguish the array index
+j = 0, …, N−1 from physical charge n = n_min + j. Center the window near
+N_g (e.g. −50 through +49 for N = 100 near N_g = 0). The resonator obeys
+
+  α̇ = −(iΔ + κ / 2) α + F(t) + g q e^{iω_d t},
+  q  = ⟨n⟩ − N_g,
+  F(t) = ε(t) cos(ω_d t) e^{iω_d t}.
+
+This is the non-RWA model: the counter-rotating drive term is retained.
+The envelope ε(t) is arbitrary and known. No Floquet approximation, no
+envelope averaging, and no eigenstate truncation are used.
+
+Convention notes:
+  • Δ is the resonator–drive detuning. The derivation below uses
+    ω_r = Δ + ω_d and γ = iω_r + κ / 2. If your Δ is defined with the
+    opposite sign, replace Δ → −Δ; nothing else changes.
+  • The coupling uses Im(α e^{−iω_d t}). If you use Re instead, α is
+    rotated by a global π / 2; keep the backaction sign consistent.
+
+The numerical difficulties are:
+  (i) the carrier ω_d appears in the phase integral and forces small
+      steps if it is integrated by quadrature;
+  (ii) the large static energies E_C and E_J do not commute, so the
+      original (charging + drive) vs Josephson split has an O(E_C E_J² h³)
+      splitting error even at zero coupling;
+  (iii) the backaction gq changes the resonator on the same timescale as
+      the transmon dynamics.
+
+Exact subflows eliminate carrier quadrature for the chosen envelope interpolant
+and the static charging–Josephson split. Driven transitions and backaction
+still produce splitting error, even if each subflow is evaluated exactly.
+
+
+2. WHY THE OBVIOUS SOLVER IS EXPENSIVE
+--------------------------------------
+
+Part A of the original plan (diagonal transmon + resonator) is exactly
+solvable. In practice it is evaluated by quadrature or by resolving the
+carrier. Then h is limited by ω_d, not by the physics of interest. The
+static transmon split additionally forces h ≲ 1 / E_J because charging and
+Josephson are separated.
+
+Both limitations are avoidable:
+  • The drive is known, so the carrier can be integrated in closed form.
+  • The static transmon H₀ = 4E_C(n−N_g)² + V can be diagonalized once
+    and propagated exactly. Its transition frequencies still enter the error
+    when coupling is present.
+
+
+3. STRATEGY
+-----------
+
+Work in the physical resonator frame and split the amplitude:
+
+  a(t) = α(t) e^{−iω_d t},
+  a = a_d + b.
+
+  a_d : drive-only response, closed form, state-independent (given a(0)).
+  b   : backaction response, driven by g q.
+
+Split the Hamiltonian dynamics into two exact flows:
+
+  Flow A: coupling phase (diagonal in n) + resonator update.
+          q is constant under A, so b is exactly solvable.
+  Flow B: static transmon H₀ = 4E_C(n−N_g0)² + V, exact in the
+          eigenbasis of H₀.
+
+Compose A and B symmetrically (Strang). The carrier is integrated
+analytically and the static transmon is propagated exactly. For fixed
+N_g = N_g0 the splitting error vanishes at g = 0, but for nonzero g it
+depends on the carrier and transmon dynamics. Here is why:
+
+  1. Prescribe a weak field f(t) = f₀ cos(ω_d t) multiplying Q. Start in
+     eigenstate |0⟩ of H₀; choose |1⟩ with Q₁₀ ≠ 0 and gap ω₀₁ = E₁ − E₀.
+  2. Amplitude transferred at time s evolves with E₀ before s and E₁
+     afterwards. Removing the common final phase exp(−iE₁h), its total
+     first-order contribution is −i Q₁₀ ∫₀ʰ f(s) exp(iω₀₁s) ds.
+  3. At ω₀₁ = ω_d the integrand is f₀(1 + exp(2iω_d s))/2. Over whole
+     periods the oscillatory part cancels but the constant part adds:
+     the transition amplitude is −i Q₁₀ f₀ h/2 to first order.
+  4. Let h = 4T, T = 2π/ω_d. Each A half-step integrates f alone over
+     two periods and is the identity. B gives |0⟩ only a phase. Two
+     steps of size h/2 give the same false zero, since their A intervals
+     each span one period. Norm and step doubling both miss this error.
+
+The gap-weighted integral matters because H₀ and Q do not commute:
+H₀Q − QH₀ = −(E_J/2)(S† − S). Strang is second order as h tends to zero;
+that statement is not a guarantee for steps spanning multiple periods.
+
+The baseline uses fixed N_g = N_g0. Appendix A collects optional extensions.
+
+4. DETAILED NUMERICAL SCHEME
+----------------------------
+
+4.1 Notation and exact decomposition
+
+Define
+
+  a = α e^{−iω_d t},
+  γ = iω_r + κ / 2,   ω_r = Δ + ω_d.
+
+The transmon couples to Im(a). The resonator equation in a is
+
+  ȧ = −γ a + ε(t) cos(ω_d t) + g q.
+
+Split:
+
+  ȧ_d = −γ a_d + ε(t) cos(ω_d t),   a_d(0) = a(0),
+  ḃ   = −γ b + g q,                 b(0) = 0.
+
+This is exact. The carrier lives entirely in a_d.
+
+Define
+
+  c_± = γ ± iω_d,
+  J_c(t) = ∫_0^t ε(s) e^{c s} ds.
+
+Then
+
+  a_d(t) = e^{−γt} a(0) + (1 / 2) e^{−γt} ( J_{c_+}(t) + J_{c_−}(t) ).
+
+The c_+ term is the counter-rotating response; c_− is the co-rotating
+response. Keeping both is exact — this is where the non-RWA physics is
+retained. Dropping J_{c_+} would be the RWA; do not do that here.
+
+The phase accumulated by the transmon from the resonator field is
+
+  Θ(t) = ∫_0^t Im(a(s)) ds = Θ_d(t) + Θ_b(t),
+
+with
+
+  Θ_d(t) = Im( ∫_0^t a_d(s) ds ),
+
+and the closed form
+
+  ∫_0^t a_d ds = a(0)(1 − e^{−γt}) / γ
+    + (1 / (2γ)) ( ( J_{+iω_d}(t) − e^{−γt} J_{c_+}(t) )
+                  + ( J_{−iω_d}(t) − e^{−γt} J_{c_−}(t) ) ).
+
+So Θ_d is a linear combination of the same elementary integrals J_c,
+evaluated at c = γ ± iω_d and c = ±iω_d. The carrier enters only through
+these constants, never through a time grid.
+
+
+4.2 Precompute the drive-only response
+
+Envelope representation:
+  • Represent ε(t) as a cubic spline, or piecewise linear if the pulse is
+    piecewise linear. Put knots at pulse breakpoints and on the envelope
+    scale. Do NOT put knots at the carrier scale.
+  • For each segment from t_j to t_{j+1} and each c in {c_+, c_−, +iω_d,
+    −iω_d}, compute the closed-form segment integral of ε(s) e^{c s}.
+
+For piecewise-linear ε, with ε(s) = ε_j + m_j (s − t_j) and Δ = t_{j+1} − t_j:
+
+  ∫_{t_j}^{t_{j+1}} ε(s) e^{c s} ds
+    = ε_j (e^{c t_{j+1}} − e^{c t_j}) / c
+      + m_j ( e^{c t_{j+1}} (Δ / c − 1 / c²) + e^{c t_j} / c² ).
+
+For cubic splines the same formula applies with polynomials up to degree 3
+and powers 1 / c, 1 / c², 1 / c³.
+
+Numerical care:
+  • For |c| Δ ≪ 1, use a Taylor series for ∫ poly(s) e^{c s} ds, or use
+    expm1. The resonant term c_− = iΔ + κ / 2 can be small (≈ κ / 2 when
+    ω_r ≈ ω_d); this is the important secular term.
+  • Store the cumulative Θ_d at the knots. For arbitrary t, evaluate
+    Θ_d(t) = Θ_k + (partial segment) in O(1), or O(number of knots
+    crossed) if the step spans many knots.
+  • Do not store a_d densely. Evaluate it from the closed form when needed
+    (e.g., for output). The time stepping only needs Θ_d differences and b.
+
+State-independence:
+  a_d depends on the initial condition a(0). If you scan initial states,
+  recompute the homogeneous part, or decompose it separately. For a single
+  simulation, precompute once.
+
+4.3 Static transmon eigenbasis
+
+Define
+
+  Q = diag(n − N_g0),  n = n_min, …, n_min + N−1,
+  V = −(E_J / 2)(S + S†)   (tridiagonal, open boundaries),
+  H₀ = 4E_C Q² + V.
+
+Diagonalize once:
+
+  H₀ = U diag(E) U^T,   U real orthogonal,  N×N.
+
+Store all N eigenvectors and eigenvalues. This is not eigenstate
+truncation: all N charge states are kept. The cost is O(N²) once with a
+real symmetric tridiagonal solver (e.g. LAPACK dstev), which is negligible
+for N ≤ 200.
+
+Application of the static flow over time h:
+
+  c = U^T ψ;   c_k ← exp(−i E_k h) c_k;   ψ = U c.
+
+Two real-matrix × complex-vector products per application. For N = 200
+this is ~10⁵ flops per step, which is small.
+
+4.4 The two flows
+
+FLOW A: coupling + resonator, over an interval from t0 to t1, h = t1 − t0.
+
+  During A the ψ-part is diagonal in n, so all moments of n — and hence
+  q — are constant. Therefore b is exactly solvable.
+
+  Given q at the start of A:
+
+    b(t1) = e^{−γh} b(t0) + (g q / γ)(1 − e^{−γh}),
+
+    ΔΘ_b  = Im( b(t0)(1 − e^{−γh}) / γ
+                + (g q / γ)( h − (1 − e^{−γh}) / γ ) ).
+
+  The transmon phase from the coupling is
+
+    θ_n = 2g (n − N_g0) (ΔΘ_d + ΔΘ_b),
+    ΔΘ_d = Θ_d(t1) − Θ_d(t0).
+
+  Update:
+
+    ψ_n ← exp(−i θ_n) ψ_n,
+    b   ← b(t1).
+
+  q is unchanged by A.
+
+FLOW B: static transmon, over a numerical interval h.
+
+  ψ ← U diag(exp(−i E_k h)) U^T ψ.
+
+  b is frozen during B.
+  a_d is unchanged; it is a known function of time.
+
+  After B, recompute q = ⟨Q⟩ = ψ† Q ψ. (In the charge basis this is
+  Σ_n (n − N_g0) |ψ_n|².)
+
+Time bookkeeping for Strang:
+  For a step from t0 to t0 + h:
+
+    1. A from t0 to t0 + h / 2   (Θ_d difference over the first half,
+                                  b update for h / 2);
+    2. B for h;
+    3. A from t0 + h / 2 to t0 + h (Θ_d difference over the second half,
+                                    b update for h / 2).
+
+  This advances physical time by exactly h. B does not advance the
+  physical time used to evaluate a_d; the two A half-intervals carry the
+  time bookkeeping. This is a common source of bugs.
+
+Pseudocode for one Strang step:
+
+  # state: psi (charge basis), b, q, t0
+  # precomputed: Theta_d(t), U, E, gamma, g, E_C, N_g0
+
+  # --- A, first half ---
+  dTheta_d = Theta_d(t0 + h/2) - Theta_d(t0)
+  dTheta_b = Im[ b*(1 - exp(-gamma*h/2))/gamma
+               + (g*q/gamma)*(h/2 - (1 - exp(-gamma*h/2))/gamma) ]
+  theta_n  = 2*g*(n - N_g0)*(dTheta_d + dTheta_b)
+  psi     *= exp(-1j*theta_n)
+  b        = exp(-gamma*h/2)*b + (g*q/gamma)*(1 - exp(-gamma*h/2))
+  # q unchanged
+
+  # --- B, full ---
+  c   = U.T @ psi
+  c  *= exp(-1j*E*h)
+  psi = U @ c
+  q   = real(sum(conj(psi) * (n - N_g0) * psi))
+
+  # --- A, second half ---
+  dTheta_d = Theta_d(t0 + h) - Theta_d(t0 + h/2)
+  dTheta_b = Im[ b*(1 - exp(-gamma*h/2))/gamma
+               + (g*q/gamma)*(h/2 - (1 - exp(-gamma*h/2))/gamma) ]
+  theta_n  = 2*g*(n - N_g0)*(dTheta_d + dTheta_b)
+  psi     *= exp(-1j*theta_n)
+  b        = exp(-gamma*h/2)*b + (g*q/gamma)*(1 - exp(-gamma*h/2))
+  # q is unchanged by the final diagonal phase (fixed N_g).
+
+  # output at t0+h: alpha = (a_d(t0+h) + b) * exp(1j*omega_d*(t0+h))
+
+
+4.5 Error control
+
+Use the leading local defect of the 2nd-order Strang composition:
+
+  d ≈ (h³ / 24) ( commutator(A, commutator(A, B))
+                  + 2 commutator(B, commutator(A, B)) )   (up to sign),
+
+evaluated on the extended state (t, ψ, b). Here A and B are the vector
+fields of the two flows, not just the Hamiltonian operators:
+
+  A: dψ/dt = −i 2g Im(a_d(t) + b) Q ψ,
+     db/dt = −γ b + g q(ψ),
+  B: dψ/dt = −i H₀ ψ,
+     db/dt = 0.
+
+Because A is time dependent, the brackets must be taken on the extended
+state with t as a state variable; this automatically includes the ∂_t
+terms. The α- (or b-) component of the bracket is what captures the
+backaction error.
+
+Evaluation:
+  • A is diagonal in charge (for ψ) plus a scalar (for b); B is
+    tridiagonal. The nested brackets are diagonal, tridiagonal, or
+    pentadiagonal. Applying them to the current state costs O(N), with
+    only scalar reductions for the b component.
+  • This replaces the three propagations of step doubling (six sine
+    transforms in the original scheme, or six dense matvecs in the H₀
+    scheme) with a handful of O(N) operations.
+  • For the ψ part, project out the global phase before taking the norm:
+      d_ψ ← d_ψ − ⟨ψ|d_ψ⟩ ψ.
+    Otherwise harmless global-phase errors can dominate the estimate.
+  • Combine ψ, b, and observable errors with separate tolerances.
+  • Use a PI step-size controller; reject and retry if the estimate
+    exceeds tolerance.
+  • The estimator is asymptotic. Calibrate it against step doubling and
+    retain doubling checks around pulse breakpoints and sharp features.
+  • Use the bracket estimator only in a verified small-step regime. A
+    midpoint sample or agreement between h and h/2 cannot rule out the
+    alias in §3. Establish a maximum h against an independently resolved
+    reference; include non-carrier-synchronous step and output times.
+  • Force step endpoints at drive breakpoints and requested output times.
+
+5. IMPLEMENTATION DETAILS
+-------------------------
+
+  • Store ψ in the charge basis. Keep U (N×N real) and E (N).
+  • Fuse the phase application and the q reduction.
+  • Phase handling: accumulate phase increments, not absolute phases.
+    Reduce mod 2π after forming differences. Use compensated summation
+    for Θ_d.
+  • The large charging phase 4E_C(n−N_g)²h is inside H₀ and is applied
+    through the eigenbasis as exp(−iE_k h). There is no explicit large
+    diagonal charging phase in flow A.
+  • Small-c stability: for |c|Δ ≪ 1 use a series for ∫ poly(s)e^{cs}ds;
+    use expm1 for 1 − e^{−γh}. The resonant term c_− can be small.
+  • Open boundaries: monitor population near both physical charge cutoffs.
+    Increase N if the edge population grows.
+  • Output: α(t) = (a_d(t) + b(t)) e^{iω_d t}; q(t); populations;
+    ⟨n⟩, ⟨n²⟩. Compute expensive observables only at output times.
+
+6. VALIDATION
+-------------
+
+  1. Unit test J_c and Θ_d against very fine numerical quadrature for a
+     short pulse. Expect agreement to ~1e−12.
+
+  2. g = 0 test: the split should be exact for any h, because flow A acts
+     only on the resonator and flow B only on the transmon (they
+     commute for fixed N_g = N_g0). Verify agreement to roundoff.
+
+  3. Convergence in h: halve h and verify second-order convergence.
+
+  4. Convergence in N: increase the charge cutoff and check boundary
+     populations and observables.
+
+  5. Invariants: norm conservation (the A and B flows are unitary; b is
+     contractive but does not affect the norm). With drive off and κ = 0, monitor the
+     total semiclassical energy drift.
+
+  6. Drive-only check: compare a_d against a fine numerical integration
+     of the resonator ODE with g = 0.
+
+  7. Resonant transition regression (§3): prescribe a weak sinusoidal
+     coupling coefficient independently of the cavity for this test.
+     Verify the resolved interaction-picture amplitude per unit f₀ tends
+     to −i Q₁₀ h/2 as f₀ tends to zero. Demonstrate that h = 4T and two
+     steps of 2T both miss it; verify recovery on finer, nonsynchronous
+     grids. Then test the full coupled equations on resonant and dispersive
+     pulses against a resolved unsplit reference. Compare final bare-level
+     populations and peak |α|; independently refine peak sampling so that
+     a carrier-synchronous output grid cannot hide an extremum.
+
+7. COMPLEXITY AND EXPECTED GAINS
+--------------------------------
+
+  Per step:
+    O(N)  phases and reductions,
+    O(N²) for two real-matrix × complex-vector products (H₀ split),
+    O(1) for b and Θ_d.
+
+  For N = 200 the H₀ transform dominates at ~10⁵ flops per step.
+
+8. DEFAULT CONFIGURATION
+------------------------
+
+  • Physical frame: a = α e^{−iω_d t}, split a = a_d + b.
+  • Flow A: coupling phase + resonator, exact, with q frozen.
+  • Flow B: static transmon H₀ = 4E_C(n−N_g0)² + V, exact in its eigenbasis.
+  • Strang composition, 2nd order.
+  • Cheap local defect estimator (Section 4.5), calibrated against step
+    doubling.
+  • Cubic-spline envelope, precomputed Θ_d and J_c.
+  • Keep all N charge states; monitor boundary populations; increase N if
+    needed.
+  • Force step endpoints at breakpoints and output times.
+  • No RWA: retain both J_{c_+} and J_{c_−}.
+
+
+9. PITFALLS
+-----------
+
+  • Time bookkeeping in Strang: for a step from t0 to t0 + h, do A from
+    t0 to t0 + h / 2, B for h, A from t0 + h / 2 to t0 + h. B does not
+    advance the physical time used to evaluate a_d.
+  • Sign conventions: check Im vs Re in the coupling and the backaction
+    sign. A global π / 2 rotation of α is harmless if consistent.
+  • Δ sign: the derivation assumes γ = i(Δ + ω_d) + κ / 2. If your Δ is
+    defined as ω_d − ω_r, replace Δ → −Δ.
+  • The resonant term c_− = iΔ + κ / 2 can be small; use series/expm1.
+  • The defect estimator is asymptotic. Project out the global phase
+    and enforce a reference-validated step cap (§§3, 4.5, and 6).
+
+  • Open charge boundaries are not physical. Monitor reflections and
+    increase N if needed.
+  • a_d is state-independent only given a(0). Recompute or decompose the
+    homogeneous part for scans over initial states.
+  • If ε(t) has genuine structure at the carrier scale or broadband phase
+    noise near ω_d, the envelope is not slow. Add knots and expect less
+    gain. The method remains exact for the interpolant.
+  • Even a weak resonant field can require small h: integrating the
+    carrier exactly in A does not integrate the driven transitions exactly.
+
+
+APPENDIX A. OPTIONAL EXTENSIONS AND OPTIMIZATIONS
+=================================================
+
+A.1 Cached static propagators and kernel benchmark
+
+For fixed or frequently reused h, cache the full static matrix
+P(h) = U diag(exp(−i E h)) U^T. Applying it takes one dense matvec.
+At short times nearest-neighbor hopping makes P(h) effectively banded.
+Keep entries with |j − k| ≤ K, choosing K from the actual discarded
+matrix R: ‖R‖₂ ≤ √(‖R‖₁ ‖R‖∞), computable from absolute column and row
+sums. Application then costs O(N(2K+1)). This bands P(h), not V, and
+retains every charge state. The banded step is approximate and need not
+be exactly unitary. Budget the tail across the expected step count,
+monitor norm, and compare coupled observables against the unbanded run.
+Amortize matrix construction over reused h; use the eigenbasis path for
+rare or shortened steps.
+
+  Static B kernel only, single-threaded SciPy, archived 4 GHz transmon
+  parameters, N = 200, h = 10 ps: two basis transforms plus phases took
+  about 20–23 µs; cached dense P(h), 9–10 µs; cached banded P(h) with
+  K = 10, 3.1–3.2 µs. The discarded norm bound was below 5 × 10⁻¹³ per
+  application. These measurements exclude setup and the rest of the step.
+  Report end-to-end wall time at matched observable error, including cache
+  setup for a single trajectory and separately amortized over a sweep.
+
+  For the g = 0 test in §6, compare a banded flow against its tail budget.
+
+A.2 Higher-order composition
+
+A 4th-order symmetric composition (Yoshida/Suzuki) reduces the local error
+to O(h⁵) and can take larger steps.
+
+Caveats:
+  • Standard 4th-order symmetric compositions use negative substeps. The
+    resonator damping and the time-dependent drive make negative time
+    steps potentially unstable. Use only if κh ≪ 1 and the drive is
+    defined for negative times (the closed-form segment integrals do
+    handle negative intervals). Otherwise use a 4th-order Magnus or
+    commutator-free method with positive nodes, or stay at 2nd order with
+    a smaller h.
+  • Time-dependent A requires careful node selection in the composition.
+    Verify with convergence tests.
+  • Use step doubling or a fifth-order defect estimator in place of §4.5.
+    Verify fourth-order convergence by step refinement.
+
+A.3 Backaction refinements
+
+Default: b is frozen during B. The resulting error is part of the O(h³)
+splitting error and is proportional to g. This is small in the weak-to-
+moderate coupling regime.
+
+If the error estimator shows the backaction dominates:
+
+  (a) Three-way split: A (coupling), B (H₀), C (backaction). In C, update
+      b using the q(t) produced by B and apply the corresponding diagonal
+      phase to ψ. This is more complex; derive the composition carefully.
+
+  (b) Magnus correction: include the leading commutator(A, B) contribution
+      in the step. This is the natural way to absorb the backaction error
+      without a new flow.
+
+  (c) Exact backaction during B via the eigenbasis. During B, with
+      ψ(t) = Σ_k c_k e^{−iE_k(t−t0)} |k⟩,
+
+        q(t) = Σ_{jk} c_j* c_k n_{jk} e^{i(E_j−E_k)(t−t0)}.
+
+      Then
+
+        b(t) = e^{−γ(t−t0)} b(t0)
+               + g ∫_{t0}^t e^{−γ(t−s)} q(s) ds,
+
+      and each term is elementary:
+
+        ∫ e^{−γ(t−s)} e^{iω_{jk}(s−t0)} ds
+          = ( e^{iω_{jk}(t−t0)} − e^{−γ(t−t0)} ) / (γ + iω_{jk}).
+
+      Restrict the sum to the populated levels M (typically 5–10); this
+      costs O(M²) per step. The corresponding ψ phase must be applied as
+      part of the same correction, so this is only worth it when the
+      estimator shows the backaction is the bottleneck.
+
+  (d) Dispersive shortcut: if |ω_01 − ω_r| ≫ κ, the fast components of q
+      are off-resonant. Low-pass q for the b update. The error is
+      controlled by κ / |ω_01 − ω_r|.
+
+A.4 Alternative propagator for V
+
+If you keep the original (charging + drive vs Josephson) split, or if N is
+large enough that the O(N²) eigenbasis transform dominates, propagate V
+with the Bessel band:
+
+  exp(−i V h)_{nm} = i^{n−m} J_{n−m}(E_J h).
+
+The Bessel function is negligible for |n−m| ≳ E_J h, so this is a short
+convolution:
+
+  (exp(−i V h) ψ)_n ≈ Σ_{k=−K}^{K} i^k J_k(E_J h) ψ_{n−k},
+  K ≈ E_J h + few.
+
+Cost O(N · E_J h). For Dirichlet boundaries, add image charges (a few
+terms) to impose zero amplitude just outside each end. For small h this is cheaper and
+simpler than a DST; for large h the band grows and the precomputed H₀
+eigenbasis is better.
+
+Note: the DST eigenvalues −E_J cos(kπ / (N + 1)) are the spectrum of V
+alone, not of the transmon once charging is included. Do not use them for
+H₀.
+
+  A DST costs O(N log N); a Bessel band costs O(N(2K+1)).
+
+  Split comparison: original V-split (with Bessel or DST) versus the
+     H₀ split, at matched error in q(t), α(t), and populations, on a weak
+     and a strongly driven pulse. Compare wall time. This isolates
+     whether the win is larger steps or cheaper error control.
+
+  The original DST/V split may still win for very strong drive and large
+  N; benchmark both.
+
+A.5 Interaction-picture prototype
+
+  If the main cost is step count, prototype an interaction-picture method
+  that integrates f(s) exp(i(E_j−E_k)s) for each transition, with both
+  carrier signs. This captures the leading resonant term; it is not an
+  exact finite-drive step. Advance b consistently with the evolving q,
+  control higher-order errors, and compare against the resolved unsplit
+  reference in §6, test 7, before claiming a speedup.
+
+A.6 Time-dependent offset charge
+
+  Use a fixed reference N_g0 in H₀ and expand
+
+    4E_C (n − N_g)² = 4E_C (n − N_g0)²
+                     − 8E_C δN_g (n − N_g0) + 4E_C δN_g²,
+    δN_g = N_g − N_g0.
+
+  The first term is in H₀. The linear term is a known diagonal phase in
+  flow A; the constant is a global phase. The backaction uses
+  q = ⟨Q⟩ − δN_g(t), with ⟨Q⟩ constant during A. If δN_g is piecewise
+  polynomial, the b update remains closed form (add the response to the
+  known forcing −g δN_g(t)).
+
+  In §4.4 add −8E_C (n − N_g0) ∫ δN_g(t) dt to θ_n. If tracking the
+  global phase, also integrate 4E_C δN_g² − 2g δN_g Im(a). Use the varying
+  q in both the b update and its integrated phase.
+
+A.7 Absorbing boundaries and symmetry reduction
+
+  A complex absorbing potential near the charge cutoff makes H₀ complex
+  symmetric, with complex eigenvalues. The eigenbasis is then complex
+  symmetric (not Hermitian), and the transform needs care. Use only if
+  boundary reflections are a problem; otherwise increase N and monitor
+  boundary populations.
+
+  • Particle-hole symmetry at N_g = 0 can halve N if the drive respects
+    it and the initial state occupies one symmetry sector.
+
+A.8 Compilation and ensemble runs
+
+  • Compile the time-stepping loop (C/C++/Rust/Numba/JAX). Avoid Python
+    work per step.
+  • Ensemble runs: batch over trajectories; the per-trajectory state is
+    small (N complex numbers plus one complex b).
+
+A.9 Drive-only RWA comparison
+
+  Drop the counter-rotating drive contribution consistently in a_d and
+  Θ_d to compare with the non-RWA drive. This tests the drive convention;
+  it does not by itself measure a transmon Bloch–Siegert shift.

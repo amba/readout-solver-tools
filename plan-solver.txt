@@ -1,0 +1,77 @@
+REFERENCE SOLVER: PUBLIC INTERFACE AND ACCURACY
+==============================================
+
+Build a pip-installable Python package implementing the non-RWA equations
+in ./plan-numerics-v1.txt. Use NumPy and SciPy; require no custom compiled
+extensions or JIT. Use the full static transmon eigenbasis and second-order
+Strang scheme. The accuracy modes below use whole-pulse runs.
+
+Inputs and conventions
+----------------------
+• Use ns for all times. Accept E_C/h and E_J/h in MHz (h here is Planck's
+  constant), resonator and drive frequencies in MHz, and g/(2π), κ/(2π)
+  and each segment's ε/(2π) in MHz. Multiply these frequency inputs by
+  2π × 10⁻³ exactly once to obtain internal angular rates in rad/ns.
+  Use Δ = ω_r − ω_d; the amplitude damping term is −κα/2.
+• N_g is a fixed offset charge in units of 2e, with −0.5 ≤ N_g ≤ 0.5;
+  accept both endpoints and reject values outside this interval. Expose
+  the positive integer charge cutoff n_cut: physical charges run from
+  −n_cut through +n_cut, giving N = 2 n_cut + 1 states with open ends.
+  Keep the window centered on zero throughout this gate-charge range.
+• Specify one drive frequency for the whole pulse and an ordered list of
+  (amplitude in MHz, phase in radians, duration in ns) segments of positive
+  duration. In the physical frame the forcing is ε_j cos(ω_d t + φ_j),
+  with t measured from pulse start, including across phase or amplitude
+  changes. A zero-amplitude segment represents idle time or ring-down.
+• Start at t = 0 with α = 0. Accept either a zero-based transmon level
+  index or a normalized length-N complex vector in the undriven eigenbasis
+  at the supplied N_g. Order levels by increasing energy. For coherent
+  inputs, choose real eigenvectors with their largest-magnitude charge
+  component positive (first index on a tie); expose the basis used so
+  callers can express amplitudes in exactly that convention.
+
+Accuracy: select exactly one mode
+---------------------------------
+1. Fixed step: supply a positive dt_ns. Use it as the maximum step,
+   shortening steps to end exactly at every segment boundary and pulse
+   end. Report the result without a convergence claim.
+2. Convergence: supply a positive initial_dt_ns, absolute tolerances for
+   populations and peak photon number, and a finite refinement limit.
+   Start within a maximum step validated for the parameter regime against
+   a resolved unsplit reference (see §3 and §6 of the numerical plan).
+   Rerun the entire pulse from the same initial state at successively
+   halved steps, holding the charge cutoff fixed. For each pair compute:
+
+     population change = max_k |P_k(fine) − P_k(coarse)|
+     photon change     = |peak_photons(fine) − peak_photons(coarse)|
+
+   Accept the finer run only when both changes meet their tolerances.
+   Report the final step cap, refinement count, changes, and convergence
+   status. If the limit is reached, report nonconvergence explicitly.
+   Agreement is empirical: carrier-synchronous steps can agree on a false
+   zero. Validate the step cap with nonsynchronous grids. Check charge
+   cutoff convergence separately by increasing n_cut.
+
+Outputs
+-------
+• Return all final populations P_k = |⟨k|ψ(T)⟩|² in the same undriven
+  basis used for input, regardless of the actual final cavity field.
+• Return peak_photons = max |α(t)|² over the full pulse, including both
+  endpoints, and peak_abs_alpha = √peak_photons. Estimate the peak on an
+  internal grid independent of trace requests. Resolve intrastep extrema
+  with intermediate substep evaluations and refine peak sampling until its
+  effect is small compared with the photon tolerance in convergence mode.
+• On request return (times_ns, alpha) on the accepted run's step endpoints,
+  including t = 0, segment boundaries, and T. Return complex α in the
+  rotating frame of the numerical plan. Trace collection must not change
+  the propagation, peak estimate, or convergence decision.
+
+Acceptance checks
+-----------------
+• Install with pip in a clean environment and run a two-segment pulse
+  with a phase change. At g = 0 compare the field and peak with the
+  analytic driven-cavity solution and check that populations stay fixed.
+• Test both gate-charge endpoints, cutoff refinement, and trace on/off
+  agreement. For nonzero coupling compare final populations and peak
+  photon number with a resolved unsplit reference on both a resonant and
+  a dispersive pulse. Exercise the refinement-limit failure path.
