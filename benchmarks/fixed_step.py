@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import numpy as np
 from numba import njit
-from transmon_resonator import core
+from readout_solver_tools import core
 
 circuit = core.Circuit(200, 20000, 7000, 7000, 50, 0.1, 0, 50)
 pulse = [core.PulseSegment(a, 0, 50) for a in (50, 0)]

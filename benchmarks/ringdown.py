@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 
 import numpy as np
-from transmon_resonator import Circuit, FixedStep, PulseSegment, simulate
+from readout_solver_tools import Circuit, FixedStep, PulseSegment, simulate
 
 
 def main():

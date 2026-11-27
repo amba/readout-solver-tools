@@ -1,4 +1,4 @@
-# transmon-resonator
+# readout-solver-tools
 
 A pip-installable NumPy/SciPy reference solver for the non-RWA semiclassical
 transmon--resonator equations in `plan-numerics-v1.txt`. Maximum photon number
@@ -65,7 +65,7 @@ inputs reproducible.
 ## Example
 
 ```python
-from transmon_resonator import (
+from readout_solver_tools import (
     Circuit, PulseSegment, Convergence, simulate,
 )
 
@@ -190,3 +190,7 @@ The test suite covers the `g = 0` phase-change pulse, sampled-peak convergence
 when halving the step, both gate-charge endpoints, cutoff refinement, trace
 on/off agreement, resonant and dispersive coupled pulses against the unsplit
 reference, the `gamma == 0` edge case, and the refinement-limit failure path.
+
+## License
+
+Apache License 2.0. Copyright 2026. See [`LICENSE`](LICENSE).

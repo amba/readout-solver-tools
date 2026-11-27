@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from scipy.integrate import quad
 
-from transmon_resonator import (
+from readout_solver_tools import (
     Circuit,
     Convergence,
     FixedStep,
@@ -15,7 +15,7 @@ from transmon_resonator import (
     simulate_unsplit,
     validated_max_step_ns,
 )
-from transmon_resonator.core import (
+from readout_solver_tools.core import (
     _DriveResponse,
     _static_propagator,
     _TWO_PI_MHZ_TO_RAD_PER_NS,

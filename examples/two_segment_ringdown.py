@@ -25,11 +25,11 @@ from pathlib import Path
 import numpy as np
 
 try:
-    from transmon_resonator import Circuit, FixedStep, PulseSegment, simulate
+    from readout_solver_tools import Circuit, FixedStep, PulseSegment, simulate
 except ModuleNotFoundError:
     # Allow running directly from a checkout without installing the package.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-    from transmon_resonator import Circuit, FixedStep, PulseSegment, simulate
+    from readout_solver_tools import Circuit, FixedStep, PulseSegment, simulate
 
 
 def parse_args() -> argparse.Namespace:
