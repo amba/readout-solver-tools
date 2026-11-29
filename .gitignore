@@ -5,5 +5,11 @@ obsolete/
 build/
 dist/
 *.egg-info/
+src/readout_solver_tools/_native*.so
+src/readout_solver_tools/_native*.pyd
 __pycache__/
 *.py[cod]
+
+# Local-only C benchmarks and their notes.
+benchmarks/
+README.html

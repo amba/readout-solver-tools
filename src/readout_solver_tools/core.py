@@ -591,6 +591,48 @@ class _DriveResponse:
     def theta_d(self, t: float) -> float:
         return float(np.imag(self.integral_a_d(t)))
 
+    def field_and_theta_on_grid(self, t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Evaluate both samples on a sorted grid, sharing the harmonic integrals."""
+        if self._gamma_zero or self.n_segments > max(32, len(t) // 32):
+            return self.a_d_array(t), self.integral_a_d_array(t).imag
+        field = np.empty(t.shape, dtype=complex)
+        theta = np.empty(t.shape, dtype=float)
+        stops = np.searchsorted(t, self.t_knots[1:-1])
+        lo = 0
+        for k, hi in enumerate((*stops, len(t))):
+            if lo == hi:
+                continue
+            sl = slice(lo, hi)
+            lo = hi
+            t0 = self.t_knots[k]
+            dt = t[sl] - t0
+            decay = np.exp(-self.gamma * dt)
+            lp, lm = decay * self.cum_lcp[k], decay * self.cum_lcm[k]
+            jp, jm = self.cum_jp[k], self.cum_jm[k]
+            if self.amp_plus[k] != 0:
+                # Same closed forms and small-argument branches as a_d_array
+                # and integral_a_d_array. A ringdown needs only the decay.
+                for plus in (True, False):
+                    c, w, amp = ((self.c_plus, self.c_pi, self.amp_plus[k]) if plus else
+                                 (self.c_minus, self.c_mi, self.amp_minus[k]))
+                    scaled = (amp * np.exp((c - self.gamma) * t0)
+                              * _scaled_expint_array(c, self.gamma, dt))
+                    plain = amp * np.exp(w * t0) * _expint_array(w, dt)
+                    if plus:
+                        lp += scaled
+                        jp += plain
+                    else:
+                        lm += scaled
+                        jm += plain
+            field[sl] = 0.5 * (lp + lm)
+            integral = (0.5 / self.gamma) * ((jp - lp) + (jm - lm))
+            if self.a0 != 0:
+                e = np.exp(-self.gamma * t[sl])
+                field[sl] += self.a0 * e
+                integral += self.a0 * (1.0 - e) / self.gamma
+            theta[sl] = integral.imag
+        return field, theta
+
 
 # ---------------------------------------------------------------------------
 # Strang propagation helpers
@@ -662,6 +704,7 @@ def _propagate_numba(
     g,
     omega_d,
     collect_trace,
+    matvec=None,
 ):
     dim = psi0.size
 
@@ -694,7 +737,11 @@ def _propagate_numba(
 
         # B, full step.  The static transmon propagator is precomputed for the
         # run's single step size and applied in the charge basis.
-        psi = np.dot(propagator, psi)
+        # An optional compiled matvec lets benchmarks specialize this step.
+        if matvec is None:
+            psi = np.dot(propagator, psi)
+        else:
+            psi = matvec(propagator, psi)
 
         q = 0.0
         for j in range(dim):
@@ -723,6 +770,63 @@ def _propagate_numba(
     return psi, b, peak_photons, trace_alpha
 
 
+# Radius screened below. Must equal BAND12_RADIUS in _band12.h; the native
+# extension reports its own value and the mismatch is rejected at run time.
+_BAND_RADIUS = 12
+# Largest discarded absolute row sum accepted for one matvec.
+_BAND_ROW_TOL = 1.0e-12
+
+
+def _band_only_error(propagator, q_diag):
+    """Largest discarded absolute row sum of the radius-12 band, or ``None``.
+
+    ``None`` means the band cannot be used at all: the native phase rotation
+    needs unit-spaced charges, which the built-in basis always gives. The row
+    sum bounds the perturbation of a single matvec; it is a screening
+    criterion, not a tolerance guarantee on feedback observables, because
+    errors can accumulate over the pulse.
+    """
+    dim = q_diag.size
+    if dim < 1:
+        return None
+    if dim > 1 and not np.allclose(np.diff(q_diag), 1.0, rtol=0.0, atol=1e-12):
+        return None
+    index = np.arange(dim)
+    outside = np.abs(index[:, None] - index) > _BAND_RADIUS
+    row_sums = np.where(outside, np.abs(propagator), 0.0).sum(axis=1)
+    return float(row_sums.max())
+
+
+def _load_native():
+    """Import the optional extension and confirm it bands like this module."""
+    try:
+        from . import _native
+    except ImportError as exc:
+        raise ImportError("backend='c' requires the optional native extension; "
+                          "reinstall readout-solver-tools with a C compiler "
+                          "available, or pass backend='numba'") from exc
+    if _native.radius() != _BAND_RADIUS:
+        raise RuntimeError(
+            f"native band radius {_native.radius()} does not match the "
+            f"screened radius {_BAND_RADIUS}; reinstall the package"
+        )
+    return _native
+
+
+def _propagate_c(psi, propagator, q_diag, nsteps, h, duration_ns, theta_end,
+                 theta_mid, a_d_end, a_d_mid, gr, gi, g, omega_d, collect_trace):
+    _native = _load_native()
+    trace = np.empty(nsteps + 1 if collect_trace else 0, dtype=np.complex128)
+    # The propagator is already row-major for the kernel, so it is never
+    # repacked; only the two sampled theta arrays may need a contiguous copy.
+    b, peak = _native.propagate(psi, propagator, q_diag,
+                                np.ascontiguousarray(theta_end),
+                                np.ascontiguousarray(theta_mid),
+                                a_d_end, a_d_mid, trace, h, duration_ns,
+                                gr, gi, g, omega_d)
+    return psi, b, peak, trace
+
+
 def _step_count(duration_ns: float, dt_max_ns: float) -> int:
     """Equal-step count with h at most the cap up to floating-point rounding."""
     return max(1, int(math.ceil(duration_ns / dt_max_ns - 1.0e-12)))
@@ -747,6 +851,7 @@ def _propagate(
     initial_psi: np.ndarray,
     nsteps: int,
     collect_trace: bool,
+    backend: str = "numba",
 ) -> _RunOutput:
     nsteps = max(1, int(nsteps))
     h = drive.duration_ns / nsteps
@@ -763,12 +868,38 @@ def _propagate(
     endpoints = np.arange(nsteps + 1, dtype=float) * h
     endpoints[-1] = drive.duration_ns
     midpoints = 0.5 * (endpoints[:-1] + endpoints[1:])
-    a_d_end = drive.a_d_array(endpoints)
-    a_d_mid = drive.a_d_array(midpoints)
-    theta_end = np.imag(drive.integral_a_d_array(endpoints))
-    theta_mid = np.imag(drive.integral_a_d_array(midpoints))
+    native = backend == "c"
+    if native:
+        # Report a missing extension before the band screen can mask it.
+        _load_native()
+        a_d_end, theta_end = drive.field_and_theta_on_grid(endpoints)
+        a_d_mid, theta_mid = drive.field_and_theta_on_grid(midpoints)
+    else:
+        a_d_end = drive.a_d_array(endpoints)
+        a_d_mid = drive.a_d_array(midpoints)
+        theta_end = np.imag(drive.integral_a_d_array(endpoints))
+        theta_mid = np.imag(drive.integral_a_d_array(midpoints))
 
-    psi, b, peak_photons, trace_alpha_array = _propagate_numba(
+    # The native kernel is banded, so this pass falls back to dense Numba when
+    # its step size would make the truncation visible.
+    band_error = _band_only_error(propagator, q_diag) if native else None
+    if native and band_error is not None and band_error <= _BAND_ROW_TOL:
+        kernel = _propagate_c
+    else:
+        kernel = _propagate_numba
+        if native:
+            if band_error is None:
+                detail = "the charge grid is not unit-spaced"
+            else:
+                detail = (f"the radius-{_BAND_RADIUS} band discards "
+                          f"{band_error:.1e} per matvec at dt={h:g} ns")
+            warnings.warn(
+                f"backend='c' fell back to the dense Numba kernel because "
+                f"{detail}; use a smaller step for the native kernel",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+    psi, b, peak_photons, trace_alpha_array = kernel(
         psi,
         propagator,
         q_diag,
@@ -941,6 +1072,7 @@ def simulate(
     *,
     collect_trace: bool = False,
     start_dt_cap_ns: float | None = None,
+    backend: str = "numba",
 ) -> SimulationResult:
     """Run one whole pulse with either fixed-step or convergence accuracy.
 
@@ -965,7 +1097,15 @@ def simulate(
         Optional cap on the convergence-mode starting step.  It is clipped to
         :func:`validated_max_step_ns` so that the false-zero guard cannot be
         bypassed.  It is ignored in fixed-step mode.
+    backend
+        FP64 propagation kernel: dense ``"numba"`` (default) or the native
+        banded ``"c"``.  ``"c"`` falls back to Numba, with a
+        ``RuntimeWarning``, for any pass whose step size makes the band too
+        inaccurate, and raises ``ImportError`` if the optional extension is
+        unavailable.
     """
+    if backend not in ("numba", "c"):
+        raise ValueError("backend must be 'numba' or 'c'")
     segs = _coerce_segments(segments)
     basis = build_basis(circuit)
     initial_amplitudes, initial_psi = _prepare_initial(basis, initial)
@@ -982,6 +1122,7 @@ def simulate(
             initial_psi=initial_psi,
             nsteps=nsteps,
             collect_trace=collect_trace,
+            backend=backend,
         )
         step_ns = run.step_ns
         final_amplitudes = basis.charge_to_eigen(run.final_psi)
@@ -1051,6 +1192,7 @@ def simulate(
         initial_psi=initial_psi,
         nsteps=nsteps,
         collect_trace=collect_trace,
+        backend=backend,
     )
     initial_step_ns = coarse.step_ns
 
@@ -1071,6 +1213,7 @@ def simulate(
             initial_psi=initial_psi,
             nsteps=refined_nsteps,
             collect_trace=collect_trace,
+            backend=backend,
         )
         refinement_count += 1
         refined_step_ns = fine.step_ns

@@ -1,4 +1,6 @@
 import math
+import sys
+import warnings
 
 import numpy as np
 import pytest
@@ -15,6 +17,7 @@ from readout_solver_tools import (
     simulate_unsplit,
     validated_max_step_ns,
 )
+from readout_solver_tools import core
 from readout_solver_tools.core import (
     _DriveResponse,
     _static_propagator,
@@ -35,6 +38,92 @@ def _circuit(**overrides):
     )
     values.update(overrides)
     return Circuit(**values)
+
+
+@pytest.mark.parametrize("accuracy,trace,resonator_mhz", [
+    (FixedStep(0.02), True, 6400.0),
+    (FixedStep(0.02), False, 0.002),  # small gamma*h branch
+    (Convergence(0.001, 1.e-5, 1.e-5, 4), True, 6400.0),
+])
+def test_native_backend_matches_numba(accuracy, trace, resonator_mhz):
+    pytest.importorskip("readout_solver_tools._native")
+    circuit = _circuit(n_cut=4, N_g=0.27, coupling_mhz=61.0,
+                       resonator_freq_mhz=resonator_mhz, kappa_mhz=0.001)
+    initial = np.zeros(9, dtype=complex)
+    initial[:2] = [1 / np.sqrt(2), 1j / np.sqrt(2)]
+    args = circuit, [(53., 0.4, 0.1513), (0., 0., 0.11)], accuracy, initial
+    expected = simulate(*args, collect_trace=trace)
+    # The circuit is small enough that the whole matrix is inside the band, so
+    # this also asserts that the native kernel really ran.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        actual = simulate(*args, backend="c", collect_trace=trace)
+    for name in ("final_charge_state", "final_eigen_amplitudes", "populations",
+                 "final_alpha", "peak_photons"):
+        np.testing.assert_allclose(getattr(actual, name), getattr(expected, name),
+                                   rtol=1e-10, atol=1e-12)
+    assert actual.final_step_cap_ns == expected.final_step_cap_ns
+    assert actual.converged == expected.converged
+    if trace:
+        np.testing.assert_array_equal(actual.times_ns, expected.times_ns)
+        np.testing.assert_allclose(actual.alpha, expected.alpha, rtol=1e-10, atol=1e-12)
+    else:
+        assert actual.times_ns is actual.alpha is None
+
+
+@pytest.mark.parametrize("step", [0.01, 0.5])
+def test_native_backend_against_dense_numba(step):
+    pytest.importorskip("readout_solver_tools._native")
+    circuit = _circuit(n_cut=20, E_J_h_mhz=20000., N_g=0.38, coupling_mhz=61.)
+    args = circuit, [(53., .4, 2.517), (-18., .1, 5.003)], FixedStep(step)
+    dense = simulate(*args, collect_trace=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # fallback on 0.5
+        band = simulate(*args, backend="c", collect_trace=True)
+    for name in ("final_charge_state", "populations", "peak_photons", "final_alpha"):
+        np.testing.assert_allclose(getattr(band, name), getattr(dense, name),
+                                   atol=1e-10, rtol=0)
+    np.testing.assert_allclose(band.alpha, dense.alpha, atol=1e-10, rtol=0)
+
+
+def test_band_gate_follows_step_size():
+    circuit = _circuit(n_cut=20, E_J_h_mhz=20000.)
+    basis = build_basis(circuit)
+    charges = basis.charges - circuit.N_g
+    fine_error = core._band_only_error(_static_propagator(basis, 0.01), charges)
+    coarse_error = core._band_only_error(_static_propagator(basis, 0.5), charges)
+    assert fine_error <= core._BAND_ROW_TOL
+    assert coarse_error > core._BAND_ROW_TOL
+    # The native rotation needs unit-spaced charges.
+    assert core._band_only_error(
+        _static_propagator(basis, 0.01), charges + 0.3 * np.arange(charges.size)
+    ) is None
+
+
+def test_c_backend_warns_when_it_falls_back():
+    pytest.importorskip("readout_solver_tools._native")
+    args = _circuit(n_cut=20, E_J_h_mhz=20000.), [(53., .4, 2.517)], FixedStep(0.5)
+    with pytest.warns(RuntimeWarning, match="fell back to the dense Numba kernel"):
+        simulate(*args, backend="c")
+
+
+def test_c_backend_requires_its_extension(monkeypatch):
+    import readout_solver_tools
+
+    # A ``None`` entry makes importing the extension fail, which is what a
+    # build without a C compiler produces.
+    monkeypatch.setitem(sys.modules, "readout_solver_tools._native", None)
+    monkeypatch.delattr(readout_solver_tools, "_native", raising=False)
+    # The missing extension is reported before the band screen can fall back.
+    args = _circuit(), [(53., .4, 2.517)], FixedStep(0.5)
+    with pytest.raises(ImportError, match="optional native extension"):
+        simulate(*args, backend="c")
+
+
+def test_unknown_backend_is_rejected():
+    args = _circuit(), [(53., .4, 2.517)], FixedStep(0.5)
+    with pytest.raises(ValueError, match="backend must be"):
+        simulate(*args, backend="cuda")
 
 
 def test_drive_response_against_quadrature():

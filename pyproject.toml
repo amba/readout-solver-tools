@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "readout-solver-tools"
 version = "0.1.0"
 description = "Non-RWA semiclassical transmon-resonator reference solver"
-readme = "README.md"
+readme = "README.rst"
 requires-python = ">=3.9"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -18,9 +18,16 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=7"]
+examples = ["matplotlib>=3.5"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[[tool.setuptools.ext-modules]]
+name = "readout_solver_tools._native"
+sources = ["src/readout_solver_tools/_native.c"]
+depends = ["src/readout_solver_tools/_band12.h"]
+optional = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
