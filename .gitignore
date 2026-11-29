@@ -13,3 +13,4 @@ __pycache__/
 # Local-only C benchmarks and their notes.
 benchmarks/
 README.html
+examples/2026-11-28_18-25-50-gate-charge-dependence/
